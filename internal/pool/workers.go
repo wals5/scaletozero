@@ -3,6 +3,7 @@ package pool
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -34,20 +35,23 @@ func (w *worker) warm() bool { return w.accepting() && w.fullSize() && !w.busy()
 // Give a starting or unreachable worker a minute to recover. After that it
 // still consumes a hard slot, but cannot satisfy demand on its own.
 func (w *worker) unavailable(now time.Time) bool {
-	if w.ready() || w.instance.Maintenance {
+	if w.ready() || w.instance.Maintenance || w.busy() || w.status.AdmissionBlocked {
 		w.unavailableSince = time.Time{}
 		return false
 	}
 	if w.unavailableSince.IsZero() {
 		w.unavailableSince = now
 	}
-	return w.active == 0 && now.Sub(w.unavailableSince) >= time.Minute
+	return now.Sub(w.unavailableSince) >= time.Minute
 }
 
-func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot) bool {
+func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot, clock func() time.Time) bool {
 	now := view.ObservedAt
 	warm, busy := 0, 0
 	for _, w := range c.workers {
+		if w.ready() && w.firstReady.IsZero() {
+			w.firstReady = now
+		}
 		if w.busy() {
 			busy++
 		} else if w.warm() {
@@ -57,7 +61,17 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot) bool
 		case w.draining:
 			view.Draining++
 		case w.unavailable(now):
-			view.Unavailable++
+			// At the hard limit an engine stuck in startup can block the
+			// entire queue. Only a responsive, known idle supervisor may be
+			// retired, and only through the normal two-phase drain.
+			if view.Workers >= c.policy.MaxWorkers && (view.Queued > 0 || c.policy.WarmWorkers > 0) &&
+				w.status.Active != nil && (w.status.Phase == protocol.Starting || w.status.Phase == protocol.Failed) {
+				c.launch.fail(clock(), fmt.Sprintf("worker %s remained unready for one minute", w.instance.ID))
+				w.draining = true
+				view.Draining++
+			} else {
+				view.Unavailable++
+			}
 		case w.ready() && w.instance.Standby:
 			view.Standby++
 		case w.ready():
@@ -104,8 +118,9 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot) bool
 			c.restore(view.Queued, missingWarm)
 		}
 		missing := min(view.Target-available, c.policy.MaxWorkers-view.Workers)
-		view.Workers += c.provision(ctx, missing)
+		c.provision(ctx, view, missing, clock)
 	}
+	c.capacityStatus(view, view.Queued > 0 || missingWarm > 0)
 	return view.Queued > 0 || view.Draining > 0 || missingWarm > 0
 }
 
@@ -145,23 +160,6 @@ func (c *Controller) restore(queued, missingWarm int) {
 	}
 }
 
-// Retries use the same name until either Create or List observes that ID.
-func (c *Controller) provision(ctx context.Context, missing int) int {
-	created := 0
-	for created < missing && ctx.Err() == nil {
-		if c.creating == "" {
-			c.creating = "stz-" + protocol.NewID()
-		}
-		if _, err := c.runtime.Create(ctx, c.creating); err != nil {
-			slog.Warn("cannot provision worker", "id", c.creating, "error", err)
-			break
-		}
-		c.creating = ""
-		created++
-	}
-	return created
-}
-
 func (c *Controller) stop(ctx context.Context, w *worker) {
 	if w.terminationAck || w.active != 0 || w.instance.Deleting || w.instance.Exited || w.status.Phase == "" || w.status.Phase == protocol.Terminating {
 		return
@@ -180,18 +178,12 @@ func (c *Controller) stop(ctx context.Context, w *worker) {
 
 // observe reconciles against the runtime's complete inventory. Missing UIDs
 // cancel outstanding requests. Never carry over a previously healthy sample.
-func (c *Controller) observe(ctx context.Context, instances []runtime.Instance) {
+func (c *Controller) observe(ctx context.Context, instances []runtime.Instance, now time.Time) {
 	current := make(map[string]*worker, len(instances))
 	var probes sync.WaitGroup
 	for _, instance := range instances {
 		if c.creating == instance.ID {
 			c.creating = ""
-		}
-		if instance.Exited && !instance.Deleting {
-			// Keep counting this UID until List confirms removal.
-			if err := c.runtime.Delete(ctx, instance); err != nil {
-				slog.Warn("cleanup failed", "worker", instance.ID, "error", err)
-			}
 		}
 		w := c.workers[instance.UID]
 		if w == nil {
@@ -200,6 +192,13 @@ func (c *Controller) observe(ctx context.Context, instances []runtime.Instance) 
 		}
 		current[instance.UID] = w
 		w.instance, w.status = instance, protocol.Status{}
+		if instance.Exited && !instance.Deleting {
+			c.unexpectedExit(w, now)
+			// Keep counting this UID until List confirms removal.
+			if err := c.runtime.Delete(ctx, instance); err != nil {
+				slog.Warn("cleanup failed", "worker", instance.ID, "error", err)
+			}
+		}
 		if instance.Exited || instance.Deleting {
 			w.draining = true
 			if instance.Exited {
@@ -213,6 +212,7 @@ func (c *Controller) observe(ctx context.Context, instances []runtime.Instance) 
 		// After a positive terminate acknowledgment only the runtime can
 		// confirm exit. The guest may no longer answer management requests.
 		if w.terminationAck || instance.URL == "" || instance.Maintenance {
+			w.unreachable = false
 			continue
 		}
 		probes.Add(1)
@@ -235,6 +235,7 @@ func (c *Controller) observe(ctx context.Context, instances []runtime.Instance) 
 	}
 	for uid, w := range c.workers {
 		if current[uid] == nil {
+			c.unexpectedExit(w, now)
 			w.cancel()
 		}
 	}

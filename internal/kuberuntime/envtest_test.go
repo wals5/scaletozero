@@ -52,6 +52,23 @@ func TestKubernetesAPI(t *testing.T) {
 	t.Run("WorkerIdentity", func(t *testing.T) {
 		checkIdentity(t, ctx, newRuntime(t, core, cfg))
 	})
+	t.Run("WrapperAndRevision", func(t *testing.T) {
+		cfg := wrappedConfig()
+		r := newRuntime(t, core, cfg)
+		w, err := r.Create(ctx, workerID+"-wrapped")
+		if err != nil || w.UID == "" {
+			t.Fatalf("API rejected wrapped worker: %+v %v", w, err)
+		}
+		pod, err := r.pods.Get(ctx, w.ID, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkWrappedPod(t, cfg, pod)
+		checkRevisionMismatch(t, ctx, core, cfg, w.ID)
+		if err := r.Delete(ctx, w); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("PendingAndFailedWorkers", func(t *testing.T) {
 		cfg.Pool = "pending"
 		checkReconciliation(t, newRuntime(t, core, cfg))

@@ -1,8 +1,10 @@
 # ScaleToZero
 
-**Run stateless batch engines on demand.** A durable job queue wakes a pool of local processes, Kubernetes Pods or Linux virtual machines. Each worker runs `compute_ctl`, which launches an engine, verifies readiness and tracks every task until completion. The engine reads and writes objects directly. A queue commit wakes the scheduler even at zero workers. VMs can restore a ready engine from a snapshot, change CPU and memory during a task and migrate with existing TCP connections. By default, the last worker exits after a continuous idle interval.
+**Run a stateless command or HTTP service on demand.** Supply a program that reads stdin and writes stdout, or bring a service with a synchronous HTTP endpoint. ScaleToZero starts compute on demand, publishes one result per job and removes idle workers. The controller stays online while compute is at zero. Use ordinary processes, Kubernetes Pods or Linux VMs with snapshot restore, live CPU and memory adjustments and TCP-preserving migration.
 
-[![A job wakes a worker. The supervisor launches its engine and forwards task descriptors. The engine accesses storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits one result and the controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
+**Try it on Linux** with `make build && bin/stz demo`. [Run your own program](#quick-start) · [Operate a pool](docs/usage.md) · [Build a VM from a Docker image](docs/oci.md)
+
+[![The CLI validates YAML and the controller matches engine revisions. Queue events wake workers. The supervisor runs an HTTP service or a command through stdin and stdout. Workers access storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits one result and the controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
 
 [Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md)
 
@@ -10,10 +12,13 @@
 
 | Capability | How it works |
 | --- | --- |
+| **Use an existing program** | The command adapter streams an input object to stdin, stages stdout and publishes it on success. An HTTP service can stay resident across tasks. |
+| **Keep results tied to the right engine** | A database belongs to one revision. An incompatible configuration stops startup before recovery. A retry keeps the original job history. |
+| **Bring a container image** | Use a Kubernetes init container to install the wrapper or build a VM filesystem from a local Linux amd64 image. Select an explicit command in either case. |
 | **Wake on demand** | A committed submission signals the scheduler. Completion and VM readiness release waiting work without waiting for the next regular poll. |
 | **Restore a ready engine from zero** | Capture one unassigned Linux VM before its first task. Reuse its initialized engine with a new worker identity and gateway. The controller retains the file while all VMs are gone. |
 | **Keep a warm reserve** | For latency-sensitive pools, keep extra ready VMs and replenish them as work arrives. This costs idle capacity and is off by default. |
-| **One scaling policy across engines** | The controller sees queue depth, active leases, worker readiness and available slots. Engine code lives behind a small HTTP contract. |
+| **One scaling policy across engines** | The controller sees queue depth, active leases, worker readiness and available slots. The supervisor and adapters translate those signals for the scheduler. |
 | **Adapt a running VM** | Linux counters and QEMU report pressure across the guest. Add a CPU for sustained load, restore RAM quickly under pressure and require a quiet window before each reduction. Engines need no metrics adapter. |
 | **Safe scale-in** | A blocked read still counts as active work. A lost activity sample resets the idle interval. The supervisor fences new work before it confirms drain. |
 | **Move a running VM** | Keep the gateway, TCP forwards and outbound NAT mappings in place. Move the Linux TCP stack with guest memory, then switch the active virtual NIC. |
@@ -26,48 +31,59 @@ This first implementation manages **one pool of interchangeable, synchronous wor
 
 ## Quick start
 
-Use Linux with Go 1.24+, Make, curl and jq. This example uses a shared directory to emulate the object store. Run the commands from the repository root in one Bash session.
+On Linux with Go 1.24+, Make and GNU `tr`, run the self-contained demo. It starts a temporary local pool, verifies the transformed bytes, waits for zero workers, wakes a different worker and cleans up. No cluster, Docker daemon or cloud account is required.
 
 ```bash
 make build
-demo=$(mktemp -d)
-mkdir "$demo/inputs"
-printf 'hello compute\n' > "$demo/inputs/hello.txt"
-
-bin/scaletozero --db="$demo/jobs.db" --interval=250ms --idle-timeout=5s \
-  --max-workers=2 -- "$PWD/bin/object-worker" --root="$demo" &
-controller=$!
-api=http://127.0.0.1:7070
-curl -fsS --retry-connrefused --retry 5 "$api/healthz"
+bin/stz demo
 ```
 
-Submit one job and read the result through its published key.
+### Run a Python command
+
+With Python 3.9+ installed, run these commands from the repository root. The [example program](examples/uppercase.py) uses only stdin and stdout. Its [YAML configuration](examples/local.yaml) resolves files relative to `examples/`.
 
 ```bash
-curl -fsS -H 'Content-Type: application/json' \
-  -d '{"id":"hello","input":"inputs/hello.txt"}' "$api/v1/jobs"
-for i in $(seq 1 30); do
-  job=$(curl -fsS "$api/v1/jobs/hello")
-  case "$(jq -r .state <<<"$job")" in
-    succeeded) break ;;
-    failed) echo "$job"; break ;;
-  esac
-  sleep 0.5
-done
-key=$(jq -er '.result.output' <<<"$job") && cat "$demo/$key"
+export PATH="$PWD/bin:$PATH"
+stz doctor -f examples/local.yaml
+stz up -f examples/local.yaml
+stz submit inputs/hello.txt --wait
+stz jobs
+stz status
+sleep 7
+stz status
+stz submit inputs/hello.txt --wait
+stz events
+stz down
 ```
 
-Expect `HELLO COMPUTE`. After about six seconds, `curl -fsS "$api/v1/pool"` should report zero workers. Submit a **new ID** to wake the pool again. Stop the controller with `kill "$controller" && wait "$controller"`. Keep the same database and object directory to recover jobs across restarts.
+Look for `Workers  0/2` after five seconds of continuous idleness. Each submission generates a new ID. Read the announced output key under `examples/` to find `HELLO COMPUTE`. The queue survives `stz down`. Reusing an ID with the same input returns its existing record. Use `stz retry ID --wait` after fixing a failed job.
 
-Run `make e2e` to watch **0 → 1 → 2 → 1 → 0 → 1 → 0** with two real engine processes. The test holds a read open while the other worker scales in.
+A complete local pool for a script in the same directory as `pool.yaml` can be this small.
+
+```yaml
+name: transform
+runtime: {type: local}
+engine:
+  adapter: command
+  command: [python3, transform.py]
+  files: [transform.py]
+storage: {type: local, root: .}
+scaling: {maxWorkers: 2, idleTimeout: 5s}
+```
+
+Place input files in `inputs/` beside the YAML file. Run `stz doctor` and `stz up` from that directory. See the [CLI and YAML reference](docs/usage.md) for job history, timeouts, configuration and recovery. If you already run an HTTP server, use [the service contract](#engine-contract). A service manager can run `bin/scaletozero --config pool.yaml` directly.
+
+**Upgrading an existing queue.** A database with pre-revision jobs needs a one-time explicit adoption after checking its original engine. Read the [upgrade procedure](docs/usage.md#engine-revisions) first. A different engine requires a separate database.
 
 ### S3 and Kubernetes
 
-Omit `--root` to use an existing S3-compatible bucket. The example engine needs `STZ_S3_ENDPOINT` (an HTTP or HTTPS origin), `STZ_S3_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. It accepts `AWS_SESSION_TOKEN` and defaults `STZ_S3_REGION` to `us-east-1`. Grant read access to `inputs/` and conditional writes to `results/`. Use immutable input keys. The example accepts objects up to 5 GiB and supports `--operation=uppercase` (ASCII) or `--operation=copy`.
+For a command, set `storage.type: s3` in YAML or omit `--command-root`. For the sample HTTP worker, omit its `--root` argument. The example engine needs `STZ_S3_ENDPOINT` (an HTTP or HTTPS origin), `STZ_S3_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. It accepts `AWS_SESSION_TOKEN` and defaults `STZ_S3_REGION` to `us-east-1`. Grant read access to `inputs/` and conditional writes to `results/`. Use immutable input keys. The example accepts objects up to 5 GiB and supports `--operation=uppercase` (ASCII) or `--operation=copy`.
 
-For Kubernetes, run `make image`, make the image available on cluster nodes, and follow the [deployment guide](internal/kuberuntime/README.md) before applying [the manifest](deploy/kubernetes.yaml). The controller uses a PVC for queue metadata. Worker Pods run as non-root with a read-only root filesystem and memory-backed scratch space.
+Use `--wrapper-image=scaletozero:dev` to install the wrapper into a shared volume before an ordinary engine container starts. For Kubernetes, run `make image`, make the image available on cluster nodes, and follow the [deployment guide](internal/kuberuntime/README.md) before applying [the manifest](deploy/kubernetes.yaml). The controller uses a PVC for queue metadata. Worker Pods run as non-root with a read-only root filesystem and memory-backed scratch space.
 
 ### Virtual machines
+
+Use the [Docker image guide](docs/oci.md) to package a Python interpreter and script, then launch [the VM example](examples/vm.yaml) with `stz up -f examples/vm.yaml`. The guest starts its own kernel and uses an explicit engine command.
 
 Use `make vm` to build the controller, node daemon, minimal x86-64 Linux kernel and in-memory root filesystem. The [VM guide](docs/vm.md) covers build dependencies, S3 configuration, host registration, CPU and memory limits, network forwarding and cleanup.
 
@@ -103,16 +119,23 @@ The API binds to `127.0.0.1:7070` by default. Set `STZ_API_TOKEN` to require `Au
 | Operation | Response |
 | --- | --- |
 | `POST /v1/jobs` with `{"id":"hello","input":"inputs/hello.txt"}` | 202 after commit, 200 for a matching replay, 409 if the same ID names another input, 400 for invalid descriptors |
+| `GET /v1/jobs?limit=50&after=ID` | Jobs in ID order and the next page cursor. Both query parameters are optional. |
+| `POST /v1/jobs/{id}/cancel` with no body | Remove a queued job. Return 409 for running or completed work. |
+| `POST /v1/jobs/{id}/retry` with `{"id":"new-id"}` | Retry failed or canceled work as a new job. Repeating the same retry ID is idempotent. |
+| `GET /v1/events?job=ID&limit=50` | Latest job transitions, optionally filtered by job ID. |
 | `GET /v1/jobs/{id}` | Job state, attempt count, worker and attempt IDs when assigned, and the published `result` or failure reason |
-| `GET /v1/pool` | Last observation with `queued`, `running`, `target`, total `workers`, `ready`, `standby`, `draining`, `unavailable` and `observed_at` |
+| `GET /v1/pool` | Revision, demand, workers, free slots, blocked reason, observation time and launch failures |
+| `GET /v1/template` (VM runtime) | Snapshot state, size and fallback reason, even at zero workers |
 | `GET /v1/vms` (VM runtime) | Worker UID, host, startup path, snapshot size when used, ceiling, operation, standby and optional pressure measurements |
 | `GET /healthz` | 200 when the HTTP server is running |
 
-Job IDs match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Submit a relative key under `inputs/` in the configured bucket. The [wire types and validation](internal/protocol) define the permitted characters. Descriptors are limited to 64 KiB. Jobs move from `queued` to `running` and then to `succeeded`, `failed` or back to `queued` for a retry.
+Job IDs match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Submit a relative key under `inputs/` in the configured bucket. The [wire types and validation](internal/protocol) define the permitted characters. Descriptors are limited to 64 KiB. A queued job may be canceled. Otherwise jobs move from `queued` to `running` and then to `succeeded`, `failed` or back to `queued` for a retry.
 
 ## Engine contract
 
-Pass the engine command and arguments after `--`. The supervisor executes the argument vector directly and sets `STZ_ENGINE_ADDR` to an allocated loopback address. The child must bind that address and accept these operations. Configure the paths with `--ready-path`, `--work-path` and `--drain-path`.
+**Command.** Use `--adapter=command` for a foreground program. Each assignment starts a fresh process. The [adapter](internal/commandadapter/README.md) streams one input to stdin and stores stdout after a successful exit. Each object is limited to 5 GiB. Size temporary space for concurrent outputs. A VM snapshot warms the adapter and guest, while the command still starts per job. Use stderr for logs.
+
+**HTTP (default).** Pass the engine command and arguments after `--`. The supervisor executes the argument vector directly and sets `STZ_ENGINE_ADDR` to an allocated loopback address. The child must bind that address and accept these operations. Configure the paths with `--ready-path`, `--work-path` and `--drain-path`.
 
 | Engine endpoint | Required behavior |
 | --- | --- |
@@ -157,13 +180,13 @@ Every assignment must pass through `compute_ctl`. A request that only starts bac
 
 ### 5. Dispatch work and publish results
 
-The dispatcher claims a task transactionally and sends its descriptor via `POST /work`. The engine accesses storage directly. The lease stays active until a matching attempt commits. Readers must follow `GET /v1/jobs/{id}` and its `result.output`.
+The dispatcher claims a task transactionally and sends its descriptor via `POST /work`. The HTTP engine or command adapter accesses storage directly. The lease stays active until a matching attempt commits. Readers must follow `GET /v1/jobs/{id}` and its `result.output`.
 
 Execution is **at least once**. A restart recovers outstanding leases within the attempt limit. Transport errors, HTTP 408, 409, 429 and 5xx responses can retry. Other 4xx responses fail the job. Each attempt gets a unique output key. The example S3 engine lets the controller retry from a new input stream because the original stream cannot be rewound. The queue accepts exactly one successful result per ID. Unpublished objects can remain after interruption and need a separate retention policy.
 
 ### 6. Observe load
 
-The controller polls `GET /status` for identity, phase, slot count and active work. It counts its own outstanding claims and each worker's active calls conservatively. `GET /metrics` exposes activity and available cgroup v2 counters for diagnostics. CPU utilization alone cannot prove idleness. During VM maintenance the controller keeps existing leases and skips new assignments. A separate QMP channel handles memory and migration, while the guest agent confirms the number of CPUs online.
+The [controller](cmd/scaletozero) reports admission blockers and backs off failed launches for 0.5 to 30 seconds while existing workers keep serving jobs. The controller polls `GET /status` for identity, phase, slot count and active work. It counts its own outstanding claims and each worker's active calls conservatively. `GET /metrics` exposes activity and available cgroup v2 counters for diagnostics. CPU utilization alone cannot prove idleness. During VM maintenance the controller keeps existing leases and skips new assignments. A separate QMP channel handles memory and migration, while the guest agent confirms the number of CPUs online.
 
 With `--vm-auto-resize`, a [per-VM sampler](internal/vmruntime/pressure.go) combines accepted work, Linux CPU time, available and free memory, reclaim events and actual balloon size. The [policy](internal/scaling/pressure) sees only measurements and time. It discards stale history, waits out hotplug transients and gives memory relief priority over CPU adjustments. The [actuator](internal/vmruntime/active_resize.go) pauses new admissions, checks that the same work is still running, then verifies the result. A failed memory reduction triggers an attempt to restore full RAM.
 

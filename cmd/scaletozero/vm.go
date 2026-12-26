@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -92,6 +94,18 @@ func (c config) virtualMachines() (*vmruntime.Runtime, error) {
 	if _, err := exec.LookPath(cfg.QEMU); err != nil {
 		return nil, err
 	}
+	if c.adapter == "command" || c.forwardStorage {
+		names := strings.Split(v.env, ",")
+		if v.env == "" {
+			names = nil
+		}
+		for _, key := range []string{"STZ_S3_ENDPOINT", "STZ_S3_BUCKET", "STZ_S3_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"} {
+			if _, ok := os.LookupEnv(key); ok && !slices.Contains(names, key) {
+				names = append(names, key)
+			}
+		}
+		v.env = strings.Join(names, ",")
+	}
 	if v.env != "" {
 		for _, name := range strings.Split(v.env, ",") {
 			value, ok := os.LookupEnv(name)
@@ -118,6 +132,19 @@ func (c config) virtualMachines() (*vmruntime.Runtime, error) {
 		cfg.Hosts[cfg.Initial] = v.local
 	} else if err := loadNodes(v.hosts, &cfg); err != nil {
 		return nil, err
+	}
+	if c.check && v.hosts != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for name, host := range cfg.Hosts {
+			probe, ok := host.(interface{ Check(context.Context) error })
+			if !ok {
+				return nil, fmt.Errorf("cannot preflight host %s", name)
+			}
+			if err := probe.Check(ctx); err != nil {
+				return nil, fmt.Errorf("VM host %s: %w", name, err)
+			}
+		}
 	}
 	return vmruntime.New(cfg)
 }

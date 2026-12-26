@@ -23,7 +23,14 @@ import (
 )
 
 func main() {
-	c, err := parse(os.Args[1:])
+	args, err := loadArgs(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	c, err := parse(args)
 	if errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -32,6 +39,12 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if c.check {
+		if err := check(c); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if err := run(ctx, c); err != nil {
 		log.Fatal(err)
 	}
@@ -47,6 +60,9 @@ func run(ctx context.Context, c config) error {
 }
 
 func serve(ctx context.Context, c config, ln net.Listener) (err error) {
+	if err = c.prepare(); err != nil {
+		return err
+	}
 	rt, err := c.provisioner()
 	if err != nil {
 		return err
@@ -54,7 +70,7 @@ func serve(ctx context.Context, c config, ln net.Listener) (err error) {
 	if closer, ok := rt.(io.Closer); ok {
 		defer func() { err = errors.Join(err, closer.Close()) }()
 	}
-	store, err := jobs.Open(c.db, c.maxAttempts)
+	store, err := jobs.OpenBound(c.db, c.maxAttempts, c.revision, c.adopt)
 	if err != nil {
 		return err
 	}
@@ -73,7 +89,7 @@ func serve(ctx context.Context, c config, ln net.Listener) (err error) {
 	defer cancel()
 	server := &http.Server{
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		Handler:           api.New(store, controller.Snapshot, c.apiToken, routes...),
+		Handler:           api.WithInfo(store, controller.Snapshot, api.Info{Name: c.name, Runtime: c.runtime, Adapter: c.adapter, MaxWorkers: c.policy.MaxWorkers, WarmPool: c.policy.WarmWorkers}, c.apiToken, routes...),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
 	}
@@ -93,4 +109,31 @@ func serve(ctx context.Context, c config, ln net.Listener) (err error) {
 		err = errors.Join(err, e)
 	}
 	return err
+}
+
+func check(c config) error {
+	if err := c.prepare(); err != nil {
+		return err
+	}
+	rt, err := c.provisioner()
+	if err != nil {
+		return err
+	}
+	if c.runtime == "kubernetes" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := rt.List(ctx); err != nil {
+			return fmt.Errorf("Kubernetes inventory: %w", err)
+		}
+	}
+	if closer, ok := rt.(io.Closer); ok {
+		if err = closer.Close(); err != nil {
+			return err
+		}
+	}
+	if err = jobs.CheckRevision(c.db, c.revision, c.adopt); err != nil {
+		return err
+	}
+	fmt.Printf("OK  %s  runtime=%s  adapter=%s  revision=%s  database=%s\n", c.name, c.runtime, c.adapter, c.revision, c.db)
+	return nil
 }

@@ -1,0 +1,16 @@
+name: uppercase
+listen: 127.0.0.1:0
+database: local.db
+runtime:
+  type: local
+engine:
+  adapter: command
+  files: [uppercase.py]
+  command: [python3, uppercase.py]
+scaling:
+  maxWorkers: 2
+  slots: 1
+  idleTimeout: 5s
+storage:
+  type: local
+  root: .

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-     width="1480" height="2664" viewBox="0 0 1480 2664" role="img" aria-labelledby="title desc">
+     width="1480" height="2924" viewBox="0 0 1480 2924" role="img" aria-labelledby="title desc">
   <title id="title">ScaleToZero · Engine-independent compute</title>
-  <desc id="desc">A queue commit wakes the scheduler even at zero workers. When enabled, a warm pool supplies ready slots and replenishes them. At zero VMs a new guest can restore a pristine snapshot, update its clock and bind a new worker ID, or start cold. The autoscaler chooses a target and the reconciler asks the runtime to start processes, Pods or VMs. In each worker compute_ctl launches and supervises a stateless engine. The dispatcher waits for readiness before sending work. Engines access object storage directly. Fresh workload signals guide scaling. Draining blocks new assignments before termination. At zero workers the external trigger remains available. While tasks run, guest pressure drives CPU hotplug and bounded balloon steps. The controller checks free memory after each step and attempts to restore RAM if pressure rises. Optional VM standby reduces CPUs and memory during inactivity, then restores capacity before the next assignment. For VM migration a stable gateway retains TCP forwarding and NAT. The controller copies guest state to a paused target, switches the NIC, resumes the target and releases the source. A lost host requires a new attempt on a replacement VM.</desc>
+  <desc id="desc">The stz CLI connects to the controller and submits work. A YAML pool config names one engine revision. The controller verifies the revision before opening its queue for dispatch. The command adapter streams objects through stdin and stdout. A resident HTTP service owns its own data transfer. A Kubernetes init container can install the supervisor. A local Docker image can supply the VM root filesystem. A queue commit wakes the scheduler even at zero workers. When enabled, a warm pool supplies ready slots and replenishes them. At zero VMs a new guest can restore a pristine snapshot, update its clock and bind a new worker ID, or start cold. The autoscaler chooses a target and the reconciler asks the runtime to start processes, Pods or VMs. In each worker compute_ctl launches and supervises a stateless engine. The dispatcher waits for readiness before sending work. Engines access object storage directly. Fresh workload signals guide scaling. Draining blocks new assignments before termination. At zero workers the external trigger remains available. While tasks run, guest pressure drives CPU hotplug and bounded balloon steps. The controller checks free memory after each step and attempts to restore RAM if pressure rises. Optional VM standby reduces CPUs and memory during inactivity, then restores capacity before the next assignment. For VM migration a stable gateway retains TCP forwarding and NAT. The controller copies guest state to a paused target, switches the NIC, resumes the target and releases the source. A lost host requires a new attempt on a replacement VM.</desc>
   <defs>
     <style>
       text { font-family: Inter, "Segoe UI", Arial, "Liberation Sans", sans-serif; font-size: 22px; fill: #edf5ff }
@@ -64,10 +64,38 @@
     </g>
   </defs>
 
-  <rect width="1480" height="2664" rx="20" fill="#0b1523"/>
+  <rect width="1480" height="2924" rx="20" fill="#0b1523"/>
   <text x="26" y="46" class="title">ScaleToZero <tspan class="green">· Engine-independent compute</tspan></text>
   <text x="1454" y="44" text-anchor="end" class="section blue">STATELESS WORKERS</text>
 
+  <g id="entry">
+    <rect x="24" y="70" width="1432" height="198" rx="16" class="base"/>
+    <text x="46" y="103" class="section blue">USER INTERFACE · POOL CONFIGURATION</text>
+    <text x="1434" y="103" class="note" text-anchor="end">One controller per pool</text>
+    <g text-anchor="middle">
+      <rect x="46" y="122" width="368" height="126" rx="12" class="control"/>
+      <text x="230" y="157" class="name blue">stz CLI + pool.yaml</text>
+      <text x="230" y="194" class="note">Submit · wait · cancel · retry</text>
+      <text x="230" y="225" class="note">Inspect slots and job history</text>
+      <rect x="510" y="122" width="422" height="126" rx="12" class="control"/>
+      <text x="721" y="157" class="name blue">Controller preflight</text>
+      <text x="721" y="194" class="note">Validate runtime and artifacts</text>
+      <text x="721" y="225" class="note">Match revision before recovery</text>
+      <rect x="1028" y="122" width="406" height="126" rx="12" class="meta"/>
+      <text x="1231" y="157" class="name purple">Engine packaging</text>
+      <text x="1231" y="194" class="note">Pod · install compute_ctl at init</text>
+      <text x="1231" y="225" class="note">VM · image to guest filesystem</text>
+    </g>
+    <path class="wire request" d="M416 185H504"/>
+    <path class="wire signal" d="M1026 185H938"/>
+    <path class="wire request" d="M164 249V324"/>
+    <text x="181" y="306" class="link blue">Job API</text>
+    <path class="wire request" d="M721 249V324"/>
+    <text x="739" y="306" class="link blue">Validated settings</text>
+    <path class="wire signal" d="M1318 249V324"/>
+    <text x="1300" y="306" class="link purple" text-anchor="end">Worker image</text>
+  </g>
+  <g transform="translate(0 260)">
   <!-- Demand is observable even when the worker pool is empty. -->
   <g id="control-plane">
     <rect x="24" y="70" width="1432" height="176" rx="16" class="base"/>
@@ -76,8 +104,8 @@
     <g text-anchor="middle">
       <rect x="46" y="122" width="242" height="102" rx="12" class="control"/>
       <use xlink:href="#queue" transform="translate(63 142) scale(.75)" color="#a7d3ff"/>
-      <text x="186" y="167" class="name">Work source</text>
-      <text x="167" y="200" class="note">Job API + queue</text>
+      <text x="186" y="167" class="name">Job store</text>
+      <text x="167" y="200" class="note">FIFO + events</text>
       <rect x="454" y="122" width="250" height="102" rx="12" class="control"/>
       <text x="579" y="164" class="name">Autoscaler</text>
       <text x="579" y="200" class="note">Demand + reserve</text>
@@ -114,13 +142,13 @@
       <text x="912" y="502" class="link green">Activity monitor</text>
       <text x="912" y="533" class="note">Probes + active calls</text>
       <path d="M769 484V543" stroke="#318f7c" stroke-width="1.8"/>
-      <rect x="490" y="564" width="560" height="69" rx="10" class="meta" stroke-dasharray="8 6"/>
-      <text x="770" y="592" class="link purple">Optional engine adapter</text>
-      <text x="770" y="619" class="note">Fence background tasks · confirm drain</text>
+      <rect x="490" y="564" width="560" height="69" rx="10" class="meta"/>
+      <text x="770" y="592" class="link purple">Select one engine contract</text>
+      <text x="770" y="619" class="note">HTTP service   ·   Command adapter</text>
     </g>
     <path class="wire task" d="M562 656V745"/>
     <circle cx="592" cy="702" r="15" class="green"/><text x="592" y="709" class="num">4</text>
-    <text x="616" y="709" class="link green">Start + send task</text>
+    <text x="616" y="709" class="link green">Launch + run</text>
     <path class="wire signal" d="M993 749V660"/>
     <text x="973" y="709" text-anchor="end" class="link purple">Health + result</text>
 
@@ -130,13 +158,13 @@
     <text x="1048" y="801" text-anchor="end" class="note">Child process</text>
     <path d="M490 825H1050" stroke="#318f7c" stroke-width="1.8"/>
     <g text-anchor="middle">
-      <text x="624" y="862" class="link">Execution</text>
-      <text x="624" y="896" class="note">Independent tasks</text>
-      <text x="911" y="862" class="link">Scratch space</text>
-      <text x="911" y="896" class="note">Bounded memory</text>
+      <text x="624" y="862" class="link">HTTP service</text>
+      <text x="624" y="896" class="note">/ready + /work</text>
+      <text x="911" y="862" class="link">Command</text>
+      <text x="911" y="896" class="note">stdin → stdout</text>
       <path d="M769 842V903" stroke="#318f7c" stroke-width="1.8"/>
       <rect x="490" y="927" width="560" height="45" rx="8" class="data" stroke-dasharray="8 6"/>
-      <text x="770" y="956" class="link gold">Local disk · evictable input cache only</text>
+      <text x="770" y="956" class="link gold">Disposable cache + temporary output</text>
     </g>
   </g>
 
@@ -212,7 +240,7 @@
     <use xlink:href="#bucket" transform="translate(49 1142)" color="#ffca88"/>
     <text x="113" y="1175" class="name">Object storage</text>
     <text x="49" y="1215" class="note">Durable across worker lifetimes</text>
-    <text x="49" y="1246" class="note">Direct access from the engine</text>
+    <text x="49" y="1246" class="note">Direct worker access</text>
     <g text-anchor="middle">
       <rect x="415" y="1124" width="303" height="139" rx="12" class="data"/>
       <text x="566" y="1165" class="name gold">Input partitions</text>
@@ -232,7 +260,7 @@
   <g id="vm-wake">
     <rect x="24" y="1310" width="1432" height="380" rx="16" class="base"/>
     <text x="48" y="1353" class="section blue">VM STARTUP · EVENT-DRIVEN DISPATCH</text>
-    <text x="1432" y="1353" text-anchor="end" class="note">One controller · one engine configuration</text>
+    <text x="1432" y="1353" text-anchor="end" class="note">One template per engine revision</text>
     <g text-anchor="middle">
       <rect x="48" y="1436" width="276" height="144" rx="12" class="control"/>
       <text x="186" y="1475" class="link blue">Queue commit</text>
@@ -360,5 +388,6 @@
     <text x="887" y="1351" class="note">Object I/O</text>
     <rect x="1095" y="1331" width="46" height="25" rx="5" class="meta" stroke-dasharray="7 5"/>
     <text x="1157" y="1351" class="note">Optional component</text>
+  </g>
   </g>
 </svg>

@@ -24,6 +24,11 @@ type Control interface {
 
 func Routes(c Control) func(*http.ServeMux) {
 	return func(m *http.ServeMux) {
+		if provider, ok := c.(interface {
+			TemplateStatus() vmruntime.TemplateStatus
+		}); ok {
+			m.HandleFunc("GET /v1/template", func(w http.ResponseWriter, r *http.Request) { respond(w, provider.TemplateStatus(), nil) })
+		}
 		m.HandleFunc("GET /v1/vms", func(w http.ResponseWriter, r *http.Request) {
 			respond(w, c.Inventory(), nil)
 		})

@@ -20,20 +20,26 @@ const (
 	Running   State = "running"
 	Succeeded State = "succeeded"
 	Failed    State = "failed"
+	Canceled  State = "canceled"
 )
 
 type Job struct {
-	ID       string           `json:"id"`
-	Input    string           `json:"input"`
-	State    State            `json:"state"`
-	Attempts int              `json:"attempts"`
-	Worker   string           `json:"worker,omitempty"`
-	Attempt  string           `json:"attempt,omitempty"`
-	Result   *protocol.Result `json:"result,omitempty"`
-	Error    string           `json:"error,omitempty"`
+	Revision    string           `json:"revision"`
+	RetryOf     string           `json:"retry_of,omitempty"`
+	SubmittedAt time.Time        `json:"submitted_at"`
+	UpdatedAt   time.Time        `json:"updated_at"`
+	ID          string           `json:"id"`
+	Input       string           `json:"input"`
+	State       State            `json:"state"`
+	Attempts    int              `json:"attempts"`
+	Worker      string           `json:"worker,omitempty"`
+	Attempt     string           `json:"attempt,omitempty"`
+	Result      *protocol.Result `json:"result,omitempty"`
+	Error       string           `json:"error,omitempty"`
 }
 
 type Store struct {
+	revision    string
 	db          *bolt.DB
 	maxAttempts int
 	submitted   chan struct{}
@@ -43,6 +49,7 @@ var (
 	ErrConflict = errors.New("job ID is already bound to another input")
 	ErrMissing  = errors.New("job not found")
 	ErrInvalid  = errors.New("invalid job ID or input key")
+	ErrState    = errors.New("operation not allowed in the current job state")
 	ErrStale    = errors.New("attempt is no longer current")
 	records     = []byte("jobs")
 	queue       = []byte("queue")
@@ -50,6 +57,14 @@ var (
 )
 
 func Open(path string, maxAttempts int) (*Store, error) {
+	return OpenBound(path, maxAttempts, "default", false)
+}
+
+// OpenBound verifies engine compatibility before recovering any leases.
+func OpenBound(path string, maxAttempts int, revision string, adoptLegacy bool) (*Store, error) {
+	if revision == "" {
+		return nil, errors.New("engine revision required")
+	}
 	if maxAttempts < 1 {
 		return nil, errors.New("max attempts must be positive")
 	}
@@ -57,8 +72,8 @@ func Open(path string, maxAttempts int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, maxAttempts: maxAttempts, submitted: make(chan struct{}, 1)}
-	if err = db.Update(s.recover); err != nil {
+	s := &Store{revision: revision, db: db, maxAttempts: maxAttempts, submitted: make(chan struct{}, 1)}
+	if err = db.Update(func(tx *bolt.Tx) error { return s.recover(tx, adoptLegacy) }); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -73,11 +88,14 @@ func (s *Store) Submitted() <-chan struct{} { return s.submitted }
 
 // No worker from an earlier controller can publish through this transaction.
 // A retry always uses a different output key, even if the old child is alive.
-func (s *Store) recover(tx *bolt.Tx) error {
-	for _, name := range [][]byte{records, queue, leases} {
+func (s *Store) recover(tx *bolt.Tx, adoptLegacy bool) error {
+	for _, name := range [][]byte{records, queue, leases, metadata, pendingIndex, history} {
 		if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 			return err
 		}
+	}
+	if err := s.bind(tx, adoptLegacy); err != nil {
+		return err
 	}
 	pending := tx.Bucket(leases)
 	for k, _ := pending.Cursor().First(); k != nil; k, _ = pending.Cursor().First() {
@@ -99,10 +117,17 @@ func read(tx *bolt.Tx, id string) (Job, error) {
 	}
 	var j Job
 	err := json.Unmarshal(v, &j)
+	if j.Revision == "" {
+		j.Revision = string(tx.Bucket(metadata).Get(revisionKey))
+	}
 	return j, err
 }
 
 func save(tx *bolt.Tx, j Job) error {
+	j.UpdatedAt = time.Now().UTC()
+	if err := record(tx, j); err != nil {
+		return err
+	}
 	v, err := json.Marshal(j)
 	if err != nil {
 		return err
@@ -116,7 +141,11 @@ func enqueue(tx *bolt.Tx, j Job) error {
 	if err != nil {
 		return err
 	}
-	if err = q.Put(binary.BigEndian.AppendUint64(nil, seq), []byte(j.ID)); err != nil {
+	key := binary.BigEndian.AppendUint64(nil, seq)
+	if err = indexPending(tx, j.ID, key); err != nil {
+		return err
+	}
+	if err = q.Put(key, []byte(j.ID)); err != nil {
 		return err
 	}
 	j.State = Queued
@@ -126,13 +155,34 @@ func enqueue(tx *bolt.Tx, j Job) error {
 }
 
 func (s *Store) Submit(id, input string) (j Job, created bool, err error) {
-	if !protocol.ValidID(id) || !protocol.ValidInput(input) {
+	return s.submit(id, input, "")
+}
+
+func (s *Store) Retry(original, id string) (Job, bool, error) {
+	if !protocol.ValidID(original) || original == id {
+		return Job{}, false, ErrInvalid
+	}
+	return s.submit(id, "", original)
+}
+
+func (s *Store) submit(id, input, original string) (j Job, created bool, err error) {
+	if !protocol.ValidID(id) || (original == "" && !protocol.ValidInput(input)) {
 		return Job{}, false, ErrInvalid
 	}
 	err = s.db.Update(func(tx *bolt.Tx) error {
+		if original != "" {
+			source, e := read(tx, original)
+			if e != nil {
+				return e
+			}
+			if source.State != Failed && source.State != Canceled {
+				return fmt.Errorf("%w: retry requires a failed or canceled job", ErrState)
+			}
+			input = source.Input
+		}
 		prev, e := read(tx, id)
 		if e == nil {
-			if prev.Input != input {
+			if prev.Input != input || (original != "" && original != prev.RetryOf) {
 				return ErrConflict
 			}
 			j = prev
@@ -141,9 +191,13 @@ func (s *Store) Submit(id, input string) (j Job, created bool, err error) {
 		if !errors.Is(e, ErrMissing) {
 			return e
 		}
-		j = Job{ID: id, Input: input, State: Queued}
+		j = Job{ID: id, Input: input, State: Queued, Revision: s.revision, RetryOf: original, SubmittedAt: time.Now().UTC()}
 		created = true
-		return enqueue(tx, j)
+		if e := enqueue(tx, j); e != nil {
+			return e
+		}
+		j, e = read(tx, j.ID)
+		return e
 	})
 	if err == nil && created {
 		select {
@@ -170,12 +224,8 @@ type Counts struct {
 
 func (s *Store) Counts() (c Counts, err error) {
 	err = s.db.View(func(tx *bolt.Tx) error {
-		// We only append to the tail and remove from the head. The sequence
-		// is gapless, so queue length needs no scan even with a large backlog.
-		q := tx.Bucket(queue)
-		if first, _ := q.Cursor().First(); first != nil {
-			c.Queued = int(q.Sequence() - binary.BigEndian.Uint64(first) + 1)
-		}
+		// Cancellation can remove an arbitrary entry, leaving gaps in FIFO keys.
+		c.Queued = int(tx.Bucket(pendingIndex).Sequence())
 		c.Running = tx.Bucket(leases).Stats().KeyN
 		return nil
 	})
@@ -197,7 +247,7 @@ func (s *Store) Claim(worker string) (task protocol.Task, ok bool, err error) {
 		if j.State != Queued {
 			return fmt.Errorf("job %s is not queued", j.ID)
 		}
-		if e = q.Delete(k); e != nil {
+		if e = removePending(tx, j.ID); e != nil {
 			return e
 		}
 		j.State = Running

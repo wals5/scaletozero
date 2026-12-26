@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 
 	"github.com/wals5/scaletozero/internal/jobs"
@@ -14,6 +13,29 @@ import (
 )
 
 func New(store *jobs.Store, snapshot func() pool.Snapshot, token string, routes ...func(*http.ServeMux)) http.Handler {
+	return WithInfo(store, snapshot, Info{}, token, routes...)
+}
+
+type Info struct {
+	Name        string `json:"name,omitempty"`
+	Runtime     string `json:"runtime,omitempty"`
+	Adapter     string `json:"adapter,omitempty"`
+	Revision    string `json:"revision"`
+	MaxAttempts int    `json:"max_attempts"`
+	MaxWorkers  int    `json:"max_workers"`
+	WarmPool    int    `json:"warm_pool"`
+}
+
+type Pool struct {
+	pool.Snapshot
+	Info
+}
+
+func WithInfo(store *jobs.Store, snapshot func() pool.Snapshot, info Info, token string, routes ...func(*http.ServeMux)) http.Handler {
+	if store != nil {
+		info.Revision = store.Revision()
+		info.MaxAttempts = store.MaxAttempts()
+	}
 	mux := http.NewServeMux()
 	for _, register := range routes {
 		register(mux)
@@ -23,27 +45,21 @@ func New(store *jobs.Store, snapshot func() pool.Snapshot, token string, routes 
 			ID    string `json:"id"`
 			Input string `json:"input"`
 		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, protocol.MaxBody))
-		dec.DisallowUnknownFields()
-		if dec.Decode(&submission) != nil || dec.Decode(new(any)) != io.EOF {
-			http.Error(w, "expected one job descriptor", 400)
+		if !descriptor(w, r, &submission) {
+			return
+		}
+		if !protocol.ValidID(submission.ID) {
+			http.Error(w, "id must be 1..64 letters, digits, underscores or hyphens, starting with a letter or digit", 400)
+			return
+		}
+		if !protocol.ValidInput(submission.Input) {
+			http.Error(w, "input must be a relative object key such as inputs/data.csv (omit bucket and s3://)", 400)
 			return
 		}
 		job, created, err := store.Submit(submission.ID, submission.Input)
-		switch {
-		case errors.Is(err, jobs.ErrInvalid):
-			http.Error(w, err.Error(), 400)
-		case errors.Is(err, jobs.ErrConflict):
-			http.Error(w, err.Error(), 409)
-		case err != nil:
-			http.Error(w, "cannot store job", 500)
-		case created:
-			w.Header().Set("Location", "/v1/jobs/"+job.ID)
-			write(w, 202, job)
-		default:
-			write(w, 200, job)
-		}
+		submitResponse(w, job, created, err)
 	})
+	jobRoutes(mux, store)
 	mux.HandleFunc("GET /v1/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		job, err := store.Get(r.PathValue("id"))
 		switch {
@@ -56,7 +72,7 @@ func New(store *jobs.Store, snapshot func() pool.Snapshot, token string, routes 
 		}
 	})
 	mux.HandleFunc("GET /v1/pool", func(w http.ResponseWriter, r *http.Request) {
-		write(w, 200, snapshot())
+		write(w, 200, Pool{snapshot(), info})
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

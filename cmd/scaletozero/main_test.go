@@ -17,7 +17,7 @@ func TestShutdownPersistsPendingQueue(t *testing.T) {
 	t.Setenv("STZ_API_TOKEN", "test")
 	t.Setenv("STZ_WORKER_TOKEN", "")
 	path := filepath.Join(t.TempDir(), "db")
-	c, err := parse([]string{"--db=" + path, "--interval=1h", "--compute-ctl=/bin/true", "--", "engine"})
+	c, err := parse([]string{"--db=" + path, "--interval=1h", "--compute-ctl=/bin/true", "--", "/bin/true"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,10 @@ func TestShutdownPersistsPendingQueue(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	store, err := jobs.Open(path, c.maxAttempts)
+	if err := c.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := jobs.OpenBound(path, c.maxAttempts, c.revision, false)
 	if err != nil {
 		t.Fatal(err)
 	}

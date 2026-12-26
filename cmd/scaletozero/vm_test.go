@@ -109,9 +109,20 @@ func (api *vmController) start(engine, env string, flags ...string) {
 		qemu = "qemu-system-x86_64"
 	}
 	args := []string{"--db=" + filepath.Join(t.TempDir(), "jobs.db"), "--interval=100ms", "--idle-timeout=1500ms",
-		"--runtime=vm", "--vm-kernel=../../bin/vm/bzImage", "--vm-initrd=../../bin/vm/initramfs.cpio.gz",
-		"--vm-qemu=" + qemu, "--vm-accel=" + accel, "--vm-ports=8080",
+		"--runtime=vm",
+		"--vm-qemu=" + qemu, "--vm-ports=8080",
 		"--vm-env=" + env}
+	remote := false
+	for _, f := range flags {
+		if strings.HasPrefix(f, "--vm-hosts=") {
+			remote = true
+		}
+	}
+	if remote {
+		args = append(args, "--engine-revision=vmtest")
+	} else {
+		args = append(args, "--vm-kernel=../../bin/vm/bzImage", "--vm-initrd=../../bin/vm/initramfs.cpio.gz", "--vm-accel="+accel)
+	}
 	args = append(args, flags...)
 	c, err := parse(append(args, "--", engine))
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 
 	"github.com/wals5/scaletozero/internal/jobs"
 	"github.com/wals5/scaletozero/internal/protocol"
@@ -31,12 +32,18 @@ func (c *Controller) dispatch(ctx context.Context, w *worker, counts *jobs.Count
 		if guard, ok := c.runtime.(runtime.DispatchGuard); ok {
 			finish, ok = guard.BeginDispatch(instance)
 			if !ok {
+				// A concurrent operation invalidated this observation.
+				w.status.AdmissionBlocked = true
 				break
 			}
 		}
 		t, ok, err := c.store.Claim(instance.ID)
 		if err != nil || !ok {
 			finish()
+			if err == nil {
+				// Cancellation can remove the final job between Counts and Claim.
+				counts.Queued = 0
+			}
 			return err
 		}
 		counts.Queued--
@@ -66,9 +73,19 @@ func (c *Controller) finish(event completion) error {
 	}
 	slog.Warn("attempt failed", "job", event.task.ID, "error", event.err)
 	permanent := errors.Is(event.err, protocol.ErrRejected)
-	reason := "worker unavailable or invalid response"
-	if permanent {
-		reason = event.err.Error()
+	return c.store.Finish(event.task, nil, failureReason(event.err), !permanent)
+}
+
+func failureReason(err error) string {
+	var transport *url.Error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "worker request timed out before a result was confirmed"
+	case errors.Is(err, context.Canceled):
+		return "worker disappeared before a result was confirmed"
+	case errors.As(err, &transport):
+		return "worker request failed: " + summary(transport.Err)
+	default:
+		return summary(err)
 	}
-	return c.store.Finish(event.task, nil, reason, !permanent)
 }

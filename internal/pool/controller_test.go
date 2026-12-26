@@ -85,7 +85,12 @@ func setup(t *testing.T, maxWorkers, slots int) *fixture {
 }
 func (f *fixture) tick(seconds int) {
 	f.t.Helper()
-	if _, err := f.step(f.ctx, time.Unix(int64(seconds), 0)); err != nil {
+	f.at(time.Unix(int64(seconds), 0))
+}
+
+func (f *fixture) at(now time.Time) {
+	f.t.Helper()
+	if _, err := f.step(f.ctx, func() time.Time { return now }); err != nil {
 		f.t.Fatal(err)
 	}
 }

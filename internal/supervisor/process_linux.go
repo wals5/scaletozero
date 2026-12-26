@@ -20,6 +20,7 @@ import (
 
 type Config struct {
 	Template                                   bool
+	CommandAdapter                             bool
 	ID, Token, Listen, EngineAddr              string
 	ReadyPath, WorkPath, DrainPath             string
 	Slots                                      int
@@ -63,6 +64,11 @@ func Run(cfg Config, argv []string, stdout io.Writer, signals <-chan os.Signal) 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	if cfg.CommandAdapter {
+		// The adapter owns a separate process group per in-flight command.
+		// Even on an abrupt supervisor exit it must cancel those groups.
+		cmd.SysProcAttr.Pdeathsig = syscall.SIGTERM
+	}
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "STZ_API_TOKEN=") && !strings.HasPrefix(e, protocol.TokenEnv+"=") && !strings.HasPrefix(e, "STZ_ENGINE_ADDR=") {
 			cmd.Env = append(cmd.Env, e)
@@ -109,6 +115,18 @@ func Run(cfg Config, argv []string, stdout io.Writer, signals <-chan os.Signal) 
 			_ = srv.Close()
 		}
 	}()
+	if cfg.CommandAdapter {
+		// A failed drain still needs bounded cleanup before the engine group
+		// is killed. SIGTERM cancels the adapter's active task contexts.
+		defer func() {
+			if cmd.Process.Signal(syscall.SIGTERM) == nil {
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+				}
+			}
+		}()
+	}
 	if _, err := fmt.Fprintln(stdout, "http://"+ln.Addr().String()); err != nil {
 		return err
 	}

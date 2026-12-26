@@ -20,15 +20,19 @@ import (
 )
 
 type config struct {
-	vm                             vmFlags
-	listen, db, runtime, ctl       string
-	workerToken, apiToken          string
-	interval, workTimeout          time.Duration
-	maxAttempts                    int
-	policy                         scaling.Policy
-	kube                           kuberuntime.Config
-	readyPath, workPath, drainPath string
-	engine                         []string
+	engineFiles                                         []string
+	forwardStorage                                      bool
+	name, adapter, commandRoot, engineVersion, revision string
+	adopt, check                                        bool
+	vm                                                  vmFlags
+	listen, db, runtime, ctl                            string
+	workerToken, apiToken                               string
+	interval, workTimeout                               time.Duration
+	maxAttempts                                         int
+	policy                                              scaling.Policy
+	kube                                                kuberuntime.Config
+	readyPath, workPath, drainPath                      string
+	engine                                              []string
 }
 
 func parse(args []string) (config, error) {
@@ -39,8 +43,23 @@ func parse(args []string) (config, error) {
 	}
 	f := flag.NewFlagSet("scaletozero", flag.ContinueOnError)
 	c.vm.bind(f, filepath.Dir(bin))
+	f.StringVar(&c.name, "name", "default", "display name of the pool")
+	f.BoolVar(&c.adopt, "adopt-legacy-db", false, "bind a legacy database to its verified original engine")
+	f.BoolVar(&c.check, "check-config", false, "validate runtime and engine configuration without starting workers")
+	f.StringVar(&c.adapter, "adapter", "http", "engine contract: http or command (object stdin to stdout)")
+	f.Func("engine-file", "additional local engine file to validate and version (repeatable)", func(path string) error {
+		if strings.TrimSpace(path) == "" {
+			return errors.New("engine file path required")
+		}
+		c.engineFiles = append(c.engineFiles, path)
+		return nil
+	})
+	f.BoolVar(&c.forwardStorage, "vm-s3", false, "forward the configured S3 environment into an HTTP guest")
+	f.StringVar(&c.engineVersion, "engine-revision", "", "additional version for external code, image or dependencies")
+	f.StringVar(&c.commandRoot, "command-root", "", "local object directory for command mode (default S3)")
+	f.StringVar(&c.kube.WrapperImage, "wrapper-image", "", "Kubernetes init image containing /compute_ctl")
 	f.Usage = func() {
-		fmt.Fprintln(f.Output(), "Usage: scaletozero [flags] -- ENGINE [args...]")
+		fmt.Fprintln(f.Output(), "Usage: scaletozero --config POOL.yaml [--check-config]\n       scaletozero [flags] -- ENGINE [args...]")
 		f.PrintDefaults()
 	}
 	f.StringVar(&c.listen, "listen", "127.0.0.1:7070", "API address (set STZ_API_TOKEN outside loopback)")
@@ -78,6 +97,9 @@ func parse(args []string) (config, error) {
 	if err := c.vm.validateOptions(f, c.runtime, c.policy.StandbyAfter); err != nil {
 		return c, err
 	}
+	if err := c.validateEngine(f); err != nil {
+		return c, err
+	}
 	if c.interval <= 0 || c.workTimeout <= 0 || c.maxAttempts < 1 || c.db == "" {
 		return c, errors.New("provide a database path and positive interval, work timeout and max attempts")
 	}
@@ -106,10 +128,17 @@ func parse(args []string) (config, error) {
 }
 
 func (c config) workerArgs(listen string) []string {
-	return append([]string{
+	args := []string{
 		"--listen=" + listen, fmt.Sprintf("--slots=%d", c.policy.Slots), "--work-timeout=" + c.workTimeout.String(),
-		"--ready-path=" + c.readyPath, "--work-path=" + c.workPath, "--drain-path=" + c.drainPath, "--",
-	}, c.engine...)
+		"--ready-path=" + c.readyPath, "--work-path=" + c.workPath, "--drain-path=" + c.drainPath,
+	}
+	if c.adapter == "command" {
+		args = append(args, "--adapter=command")
+		if c.commandRoot != "" {
+			args = append(args, "--command-root="+c.commandRoot)
+		}
+	}
+	return append(append(args, "--"), c.engine...)
 }
 
 func (c config) provisioner() (runtime.Runtime, error) {

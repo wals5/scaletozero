@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -94,8 +95,38 @@ func supervisorCommand(cfg guest.Config) *exec.Cmd {
 	return cmd
 }
 
+// A Docker rootfs contributes process defaults, never the command. PID 1
+// always launches the supervisor with the controller's explicit engine argv.
+func applyImage(cmd *exec.Cmd, path string) error {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var image struct {
+		Env     []string `json:"env"`
+		Workdir string   `json:"workdir"`
+	}
+	if json.Unmarshal(raw, &image) != nil || !filepath.IsAbs(image.Workdir) {
+		return errors.New("invalid image process defaults")
+	}
+	if dir, err := os.Stat(image.Workdir); err != nil || !dir.IsDir() {
+		return fmt.Errorf("image WORKDIR %q is not a directory", image.Workdir)
+	}
+	cmd.Dir = image.Workdir
+	// os/exec keeps the last value of a duplicate key. Runtime --vm-env
+	// settings take precedence over image defaults.
+	cmd.Env = append(image.Env, cmd.Env...)
+	return nil
+}
+
 func supervise(cfg guest.Config) error {
 	cmd := supervisorCommand(cfg)
+	if err := applyImage(cmd, "/.stz-image.json"); err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}

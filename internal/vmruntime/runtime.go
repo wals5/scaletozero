@@ -169,6 +169,7 @@ func (r *Runtime) Create(parent context.Context, id string) (runtime.Instance, e
 			// with a cold boot. Only a caller cancellation is inconclusive.
 			if parent.Err() == nil {
 				r.template.disabled = true
+				r.template.failure = err.Error()
 				slog.Warn("template placement failed, switching to cold boot", "startup", startup, "error", err)
 			} else if startup == buildTemplate {
 				r.template.id = ""

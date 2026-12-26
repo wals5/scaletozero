@@ -1,5 +1,5 @@
-// Package objectworker is an example synchronous engine. It never receives
-// object contents, storage endpoints or credentials over the control API.
+// Package objectworker provides a synchronous engine and shared object I/O.
+// Only object references cross the control API.
 package objectworker
 
 import (
@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/wals5/scaletozero/internal/protocol"
@@ -22,6 +24,15 @@ type Store interface {
 	create(context.Context, string, io.Reader, int64) error
 }
 
+// The store uses a single conditional PUT, including for staged command output.
+const MaxObjectSize int64 = 5 << 30
+
+var ErrTooLarge = errors.New("unsupported object size")
+
+// Processor returns a stream and its exact size. The handler closes both
+// streams. A processor may also close the input to interrupt an outstanding GET.
+type Processor func(context.Context, protocol.Task, io.ReadCloser, int64) (io.ReadCloser, int64, error)
+
 func NewHandler(store Store, operation string, delay time.Duration) (http.Handler, error) {
 	if operation != "uppercase" && operation != "copy" {
 		return nil, errors.New("operation must be uppercase or copy")
@@ -33,7 +44,24 @@ func NewHandler(store Store, operation string, delay time.Duration) (http.Handle
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("POST /work", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /work", WorkHandler(store, delay, func(ctx context.Context, _ protocol.Task, input io.ReadCloser, size int64) (io.ReadCloser, int64, error) {
+		src := transform{ctx: ctx, reader: input, uppercase: operation == "uppercase"}
+		return io.NopCloser(src), size, nil
+	}))
+	return mux, nil
+}
+
+type inputStream struct {
+	io.Reader
+	close func() error
+}
+
+func (s inputStream) Close() error { return s.close() }
+
+// WorkHandler validates a task, opens the input and creates the assigned
+// object only after the processor has produced a valid result stream.
+func WorkHandler(store Store, delay time.Duration, process Processor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		var task protocol.Task
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, protocol.MaxBody))
 		dec.DisallowUnknownFields()
@@ -51,24 +79,46 @@ func NewHandler(store Store, operation string, delay time.Duration) (http.Handle
 			}
 		}
 
-		input, size, err := store.open(ctx, task.Input)
-		if errors.Is(err, fs.ErrNotExist) {
-			http.Error(w, "input not found", http.StatusNotFound)
-			return
-		}
+		readCtx, cancel := context.WithCancel(ctx)
+		input, size, err := store.open(readCtx, task.Input)
 		if err != nil {
-			http.Error(w, "cannot open input", http.StatusBadGateway)
+			cancel()
+			if errors.Is(err, fs.ErrNotExist) {
+				http.Error(w, "input not found", http.StatusNotFound)
+			} else {
+				http.Error(w, "cannot open input", http.StatusBadGateway)
+			}
 			return
 		}
-		defer input.Close()
-		// Both transforms preserve byte length. A single conditional S3 PUT
-		// avoids buffering multipart uploads and caps the example at 5 GiB.
-		if size < 0 || size > 5<<30 {
-			http.Error(w, "unsupported object size", http.StatusRequestEntityTooLarge)
+		src := inputStream{input, sync.OnceValue(func() error {
+			cancel()
+			return input.Close()
+		})}
+		defer src.Close()
+		if size < 0 || size > MaxObjectSize {
+			http.Error(w, ErrTooLarge.Error(), http.StatusRequestEntityTooLarge)
 			return
 		}
-		src := transform{ctx: ctx, reader: input, uppercase: operation == "uppercase"}
-		err = store.create(ctx, task.Output, src, size)
+		output, n, err := process(ctx, task, src, size)
+		if err != nil {
+			log.Printf("job %s attempt %s: %v", task.ID, task.Attempt, err)
+			if errors.Is(err, ErrTooLarge) {
+				http.Error(w, ErrTooLarge.Error(), http.StatusRequestEntityTooLarge)
+			} else {
+				http.Error(w, "processing failed", http.StatusInternalServerError)
+			}
+			return
+		}
+		defer output.Close()
+		if n < 0 || n > MaxObjectSize {
+			http.Error(w, ErrTooLarge.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		if ctx.Err() != nil {
+			http.Error(w, "task canceled", http.StatusRequestTimeout)
+			return
+		}
+		err = store.create(ctx, task.Output, output, n)
 		if errors.Is(err, fs.ErrExist) {
 			http.Error(w, "output already exists", http.StatusConflict)
 			return
@@ -78,9 +128,8 @@ func NewHandler(store Store, operation string, delay time.Duration) (http.Handle
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(protocol.Result{Output: task.Output, Bytes: size})
-	})
-	return mux, nil
+		_ = json.NewEncoder(w).Encode(protocol.Result{Output: task.Output, Bytes: n})
+	}
 }
 
 type transform struct {

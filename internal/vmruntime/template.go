@@ -29,6 +29,7 @@ const (
 // Runtime.mu guards publication. Only the first guest writes the image.
 // Concurrent demand during capture gets ordinary cold workers.
 type template struct {
+	failure         string
 	image           *snapshot.Image
 	id, mac         string
 	ready, disabled bool
@@ -106,6 +107,7 @@ func (r *Runtime) prepareLocked(m *machine) {
 		r.mu.Lock()
 		if err != nil {
 			r.template.disabled = true
+			r.template.failure = err.Error()
 		} else {
 			r.template.ready = true
 			m.snapshotBytes = r.template.image.Bytes()
@@ -227,4 +229,29 @@ func (m *machine) activate(ctx context.Context, templateID string) error {
 		}
 		return true, nil
 	})
+}
+
+// TemplateStatus is independent of live workers and survives a scale to zero.
+type TemplateStatus struct {
+	State string `json:"state"`
+	Bytes int64  `json:"bytes,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+func (r *Runtime) TemplateStatus() TemplateStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.template
+	switch {
+	case t == nil:
+		return TemplateStatus{State: "off"}
+	case t.disabled:
+		return TemplateStatus{State: "fallback", Error: t.failure}
+	case t.ready:
+		return TemplateStatus{State: "ready", Bytes: t.image.Bytes()}
+	case t.id != "":
+		return TemplateStatus{State: "building"}
+	default:
+		return TemplateStatus{State: "empty"}
+	}
 }

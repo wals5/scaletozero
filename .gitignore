@@ -3,3 +3,6 @@
 *.cover
 coverage.out
 __pycache__/
+
+.stz/
+/examples/results/

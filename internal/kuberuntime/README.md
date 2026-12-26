@@ -4,10 +4,16 @@ The controller creates one standalone Pod per worker. Each allocation gets a fre
 
 ## Pod contract
 
-- The image must contain `/compute_ctl` and the engine executable. The wrapper runs as PID 1 with UID and GID 65532. The root filesystem is read-only. A memory-backed `/tmp` counts against the container's memory limit. CPU and memory requests equal their limits.
+- The default worker image contains `/compute_ctl` and the engine executable. For an existing engine image, supply `--wrapper-image` as described below. The wrapper runs as PID 1 with UID and GID 65532. The root filesystem is read-only. A memory-backed `/tmp` counts against the container's memory limit. CPU and memory requests equal their limits.
 - The wrapper receives `STZ_WORKER_TOKEN` from key `token` in the configured Secret. A separate optional Secret supplies the engine environment. Keep credentials out of arguments. The worker has no mounted Kubernetes API token.
 - The controller connects directly to Pod IPs on TCP 9090. The kubelet checks `GET /readyz`. Management access remains available during drain. A Pod IP alone does not establish readiness. Restrict this HTTP traffic to a trusted, isolated network.
 - Pending workers occupy capacity. Only `Succeeded` and `Failed` phases confirm exit. Pods use `restartPolicy: Never` and stay visible to reconciliation through deletion. A successful delete request does not confirm process exit.
+
+## Use an existing engine image
+
+Set `--image` to your application image and `--wrapper-image` to the matching ScaleToZero image. An init container runs `/compute_ctl --install-dir=/stz`. It places a static supervisor on an emptyDir volume that the application mounts at `/stz`. The application container starts `/stz/compute_ctl` with the explicit engine argv. This reserves the `/stz` mount. The image entrypoint is overridden.
+
+For a Python filter use `--adapter=command --engine-secret=stz-engine -- python3 /app/uppercase.py` after the Kubernetes flags. The engine Secret provides S3 settings. Plan for concurrent output files in memory-backed scratch. Use a different pool and database when changing engine revisions. A Pod in the same pool with a missing or different revision blocks inventory instead of silently accepting work.
 
 ## Permissions and deployment
 

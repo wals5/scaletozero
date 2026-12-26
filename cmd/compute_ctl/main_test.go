@@ -37,6 +37,12 @@ func TestMain(m *testing.M) {
 			return
 		}
 		switch os.Args[1] {
+		case commandChild:
+			main()
+			return
+		case "filter":
+			filter(os.Args[2])
+			return
 		case "ctl":
 			os.Args = os.Args[1:]
 			main()
@@ -114,13 +120,18 @@ type process struct {
 
 func start(t *testing.T, mode string, flags ...string) *process {
 	t.Helper()
+	return startWorker(t, mode, []string{os.Args[0], "engine", mode, "$literal arg"}, flags...)
+}
+
+func startWorker(t *testing.T, mode string, argv []string, flags ...string) *process {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	grace := "3s"
 	if mode == "ignore" {
 		grace = "200ms"
 	}
 	args := append([]string{"ctl", "--id=w1", "--slots=1", "--shutdown-timeout=" + grace}, flags...)
-	cmd := exec.CommandContext(ctx, os.Args[0], append(args, "--", os.Args[0], "engine", mode, "$literal arg")...)
+	cmd := exec.CommandContext(ctx, os.Args[0], append(append(args, "--"), argv...)...)
 	cmd.Env = append(os.Environ(), protocol.TokenEnv+"=test-only", "STZ_ENGINE_ADDR=invalid", "GORACE=atexit_sleep_ms=0")
 	cmd.Stderr = os.Stderr
 	p, err := cmd.StdoutPipe()

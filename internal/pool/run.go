@@ -47,7 +47,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			}
 		case <-timer.C:
 			start := time.Now()
-			pending, err := c.step(ctx, start)
+			pending, err := c.step(ctx, time.Now)
 			if err != nil {
 				return err
 			}
@@ -77,7 +77,12 @@ func backoff(previous time.Duration) time.Duration {
 func (c *Controller) nextCheck(start, now time.Time, pendingDelay time.Duration) time.Time {
 	delay := c.interval
 	if pendingDelay > 0 {
-		delay = min(delay, pendingDelay)
+		if len(c.workers) == 0 && c.launch.retryAt.After(start) {
+			// No readiness probes to perform during the launch cooldown.
+			delay = min(delay, c.launch.retryAt.Sub(now))
+		} else {
+			delay = min(delay, pendingDelay)
+		}
 	}
 	next := now.Add(delay)
 	for _, w := range c.workers {

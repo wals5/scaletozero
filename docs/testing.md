@@ -2,7 +2,7 @@
 
 [Architecture](../README.md#design) · [VM migration](vm.md) · [Kubernetes deployment](../internal/kuberuntime/README.md) · [Proposed Spark integration](engines/spark.md)
 
-**Start with `make check` on Linux.** It runs vet, Go tests with the race detector and three real-process suites. The Kubernetes API, Docker and kind targets are independent so a missing cluster cannot silently turn a cluster check into a pass.
+**Start with `make check` on Linux.** It runs vet, Go tests with the race detector and five real-process suites and offline image packaging tests. The Kubernetes API, Docker and kind targets are independent so a missing cluster cannot silently turn a cluster check into a pass.
 
 ## Test commands
 
@@ -15,6 +15,7 @@
 | `make integration` | Kubernetes 1.31 [envtest](https://book.kubebuilder.io/reference/envtest) binaries in `KUBEBUILDER_ASSETS` | Actual API server validation, conflicting resource versions, stable worker identity, unschedulable Pods, replacement after failure, eviction and UID-fenced deletion |
 | `make smoke` | Docker, curl, GNU timeout and a CA bundle | A read-only, non-root container with the supervisor as PID 1 exits through both API drain and SIGTERM |
 | `make vm-test` | x86-64 Linux, kernel build tools, QEMU with libslirp and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, scale-to-zero, template capture and restore, warm capacity, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
+| `make oci-test` | VM tools, Docker, system Python 3 and ldd | Build an offline amd64 image, export it, verify Python and S3 on a template boot and a second wake after zero |
 | `make vm-bench` | Same VM tools as above | Five cold boots and five snapshot restores from zero, plus a separate warm-pool run |
 | `make kind` | Go, Docker, kind 0.27, kubectl 1.31, jq, GNU timeout, OpenSSL and curl with AWS SigV4 | A control plane, two workers, scheduler, kubelet, PVC recovery, Pod eviction and MinIO |
 
@@ -29,6 +30,14 @@ go test -p 1 -count=1 -race -tags='vmtest integration' -timeout=10m \
   -coverpkg=./... -coverprofile=coverage.out ./...
 go tool cover -func=coverage.out | tail -1
 ```
+
+## User workflows
+
+- [CLI lifecycle](../tests/cli_e2e.py) starts in a new directory. Run the demo, check a nested YAML file, reject missing artifacts and invalid runtime flags, start a managed or foreground pool on an ephemeral port, inspect its address and verify cancellation, pagination, event history, wait timeouts, retries, shutdown and restart.
+- [Command lifecycle](../tests/command_e2e.py) verifies byte streams, literal arguments, per-attempt context, concurrent work, timeout cleanup and publication after successful exit only. Switch the engine or edit a script with unfinished tasks and require rejection before recovery. Restore the original code and finish the jobs.
+- [Database regression tests](../internal/jobs/management_test.go) race cancellation with claim, exercise holes in the FIFO and validate revision adoption with old queue files. [Pool diagnostics](../internal/pool/diagnostics_test.go) cover launch retry deadlines, stale observations and unavailable workers.
+- [Image packing](../tests/oci_pack.py) checks guest files and unsupported layouts. [OCI and VM](../tests/oci_vm.py) uses `stz doctor`, `up` and `submit` with a copy of the [VM example](../examples/vm.yaml). It checks Python output against the S3 fixture, verifies that `stz status` reports a ready snapshot at zero workers and confirms that a new VM restores the snapshot. Run `make oci-test` separately from CPU-sensitive benchmarks.
+- [Kubernetes wrapper tests](../internal/kuberuntime/wrapper_test.go) inspect application and init containers. Envtest also checks that the real API server accepts the spec. [The Docker test](../tests/oci_container.py) installs the wrapper on a shared volume and executes an unmodified Python image with that mount. Pod execution still requires a cluster.
 
 ## The local lifecycle
 

@@ -180,3 +180,22 @@ func (m *session) Close() error {
 	})
 	return m.err
 }
+
+// Check contacts the configured daemon without acquiring a VM lease. Keep
+// this out of normal startup so a failed primary cannot block a fallback.
+func (r *remote) Check(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", r.base+"/healthz", nil)
+	if err != nil {
+		return err
+	}
+	client := http.Client{Transport: &http.Transport{TLSClientConfig: r.tls, DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("node health returned %s", res.Status)
+	}
+	return nil
+}

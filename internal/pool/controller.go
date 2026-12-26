@@ -26,13 +26,26 @@ type Workers interface {
 
 type Snapshot struct {
 	jobs.Counts
-	Workers     int       `json:"workers"`
-	Target      int       `json:"target"`
-	Unavailable int       `json:"unavailable"`
-	Ready       int       `json:"ready"`
-	Standby     int       `json:"standby"`
-	Draining    int       `json:"draining"`
-	ObservedAt  time.Time `json:"observed_at"`
+	Workers           int       `json:"workers"`
+	Target            int       `json:"target"`
+	Unavailable       int       `json:"unavailable"`
+	Ready             int       `json:"ready"`
+	Standby           int       `json:"standby"`
+	Draining          int       `json:"draining"`
+	AvailableSlots    int       `json:"available_slots"`
+	Starting          int       `json:"starting"`
+	Maintenance       int       `json:"maintenance"`
+	Reduced           int       `json:"reduced"`
+	AdmissionBlocked  int       `json:"admission_blocked"`
+	Unreachable       int       `json:"unreachable"`
+	UnknownActivity   int       `json:"unknown_activity"`
+	BlockedReason     string    `json:"blocked_reason,omitempty"`
+	InventoryError    string    `json:"inventory_error,omitempty"`
+	LastLaunchError   string    `json:"last_launch_error,omitempty"`
+	LastLaunchErrorAt time.Time `json:"last_launch_error_at,omitzero"`
+	NextLaunchAt      time.Time `json:"next_launch_at,omitzero"`
+	CheckedAt         time.Time `json:"checked_at"`  // Last queue check, including inventory failures.
+	ObservedAt        time.Time `json:"observed_at"` // Last successful inventory observation.
 }
 
 type worker struct {
@@ -40,6 +53,8 @@ type worker struct {
 	status           protocol.Status
 	idleSince        time.Time
 	unavailableSince time.Time
+	firstReady       time.Time
+	launchedHere     bool
 	active           int // assigned here, including work whose result is being committed
 	draining         bool
 	terminationAck   bool
@@ -58,6 +73,7 @@ type Controller struct {
 	interval time.Duration
 	workers  map[string]*worker
 	creating string
+	launch   launchBackoff
 	done     chan completion
 	wg       sync.WaitGroup
 	latest   atomic.Pointer[Snapshot]
@@ -88,7 +104,8 @@ func (c *Controller) Snapshot() Snapshot {
 }
 
 // step reports whether unresolved demand or shutdown needs a prompt recheck.
-func (c *Controller) step(ctx context.Context, now time.Time) (bool, error) {
+func (c *Controller) step(ctx context.Context, clock func() time.Time) (bool, error) {
+	now := clock()
 	instances, err := c.runtime.List(ctx)
 	if err != nil {
 		for _, w := range c.workers {
@@ -96,18 +113,24 @@ func (c *Controller) step(ctx context.Context, now time.Time) (bool, error) {
 			w.reclaimRequested = false
 		}
 		slog.Warn("cannot list workers", "error", err)
-		counts, err := c.store.Counts()
-		return counts.Queued > 0 || c.policy.WarmWorkers > 0 || len(c.workers) > 0, err
+		view := c.Snapshot()
+		view.InventoryError = summary(err)
+		view.BlockedReason = "inventory_unavailable"
+		view.AvailableSlots = 0
+		view.Counts, err = c.store.Counts()
+		if err != nil {
+			return false, err
+		}
+		view.Target = c.policy.Target(view.Queued, view.Running)
+		c.publish(view, clock())
+		return view.Queued > 0 || c.policy.WarmWorkers > 0 || len(c.workers) > 0, nil
 	}
-	c.observe(ctx, instances)
+	c.observe(ctx, instances, now)
 	counts, err := c.store.Counts()
 	if err != nil {
 		return false, err
 	}
-	view := Snapshot{
-		Counts: counts, Target: c.policy.Target(counts.Queued, counts.Running),
-		Workers: len(c.workers), ObservedAt: now,
-	}
+	view := Snapshot{Counts: counts, Workers: len(c.workers), ObservedAt: now}
 	// Fill open slots before taking a whole worker from the warm reserve.
 	for _, busy := range []bool{true, false} {
 		for _, w := range c.workers {
@@ -122,7 +145,8 @@ func (c *Controller) step(ctx context.Context, now time.Time) (bool, error) {
 			}
 		}
 	}
-	pending := c.reconcileCapacity(ctx, &view)
-	c.latest.Store(&view)
+	view.Target = c.policy.Target(view.Queued, view.Running)
+	pending := c.reconcileCapacity(ctx, &view, clock)
+	c.publish(view, clock())
 	return pending, nil
 }

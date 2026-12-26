@@ -162,3 +162,20 @@ func TestVMWarmPool(t *testing.T) {
 		t.Fatal("unexpected worker after scale-in", remaining)
 	}
 }
+
+func TestSnapshotStatusAtZero(t *testing.T) {
+	api := startVMController(t, 0, "--vm-snapshot-dir="+t.TempDir(), "--max-workers=1")
+	var state vmruntime.TemplateStatus
+	api.request("template", "", 200, &state)
+	if state.State != "empty" {
+		t.Fatal(state)
+	}
+	api.submit("prime", 202)
+	api.waitResult("prime", 1)
+	first := api.onlyVM()
+	api.waitZero(first)
+	api.request("template", "", 200, &state)
+	if state.State != "ready" || state.Bytes == 0 || state.Bytes != first.SnapshotBytes {
+		t.Fatal(state, first)
+	}
+}

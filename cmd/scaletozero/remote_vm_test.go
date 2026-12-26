@@ -249,3 +249,20 @@ func TestVMStandbyRestoreFailure(t *testing.T) {
 	}
 	api.waitZero(now)
 }
+
+func TestRemotePreflight(t *testing.T) {
+	hosts := vmnodes.Pair(t)
+	t.Setenv("STZ_API_TOKEN", "")
+	t.Setenv("STZ_WORKER_TOKEN", "")
+	c, err := parse([]string{"--db=" + t.TempDir() + "/q.db", "--runtime=vm", "--engine-revision=vmtest", "--check-config", "--vm-hosts=" + hosts.RegistryPath, "--", "/engine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = check(c); err != nil {
+		t.Fatal(err)
+	}
+	hosts.Nodes["a"].Stop()
+	if err = check(c); err == nil {
+		t.Fatal("preflight missed an offline VM host")
+	}
+}

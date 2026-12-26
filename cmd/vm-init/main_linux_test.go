@@ -1,8 +1,14 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/wals5/scaletozero/internal/vm/guest"
 )
 
 func TestBootConfig(t *testing.T) {
@@ -40,6 +46,39 @@ func TestTemplateCommand(t *testing.T) {
 			if _, err := parseConfig([]byte(strings.Replace(raw, "--listen=:9090", override, 1))); err == nil {
 				t.Fatalf("accepted %s override", override)
 			}
+		}
+	}
+}
+
+func TestApplyImage(t *testing.T) {
+	cfg := guest.Config{ID: "guest", Token: "private", Args: []string{"--", "python3", "app.py"}, Env: []string{"APP_MODE=override"}}
+	cmd := supervisorCommand(cfg)
+	workdir := t.TempDir()
+	path := filepath.Join(workdir, "image.json")
+	if err := applyImage(cmd, path); err != nil || cmd.Dir != "" {
+		t.Fatalf("plain guest: %v", err)
+	}
+	data, err := json.Marshal(map[string]any{"env": []string{"APP_MODE=default", "PATH=/opt/bin"}, "workdir": workdir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyImage(cmd, path); err != nil {
+		t.Fatal(err)
+	}
+	env := cmd.Environ()
+	if cmd.Dir != workdir || !slices.Contains(env, "PATH=/opt/bin") || !slices.Contains(env, "APP_MODE=override") ||
+		slices.Contains(env, "APP_MODE=default") || !slices.Equal(cmd.Args, []string{"/compute_ctl", "--id=guest", "--", "python3", "app.py"}) {
+		t.Fatal("image defaults changed worker argv or ignored runtime overrides")
+	}
+	for _, bad := range []string{"{", `{"workdir":"relative"}`, `{"workdir":"/not-an-image-directory"}`} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyImage(cmd, path); err == nil {
+			t.Fatal("accepted malformed image defaults")
 		}
 	}
 }

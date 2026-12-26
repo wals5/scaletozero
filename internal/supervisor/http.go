@@ -190,11 +190,26 @@ func (w *worker) work(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.mu.Unlock()
 	if err == nil && code >= 400 && code <= 599 {
-		http.Error(rw, "engine rejected task", code)
+		reason := protocol.FailureDetail(out)
+		if reason == "" {
+			reason = "engine rejected task"
+		}
+		http.Error(rw, reason, code)
+		return
+	}
+	switch {
+	case code == http.StatusAccepted:
+		http.Error(rw, "asynchronous engine response requires a synchronous adapter", http.StatusBadGateway)
+		return
+	case errors.Is(err, context.DeadlineExceeded):
+		http.Error(rw, "engine task timed out", http.StatusBadGateway)
+		return
+	case err != nil:
+		http.Error(rw, "engine connection lost", http.StatusBadGateway)
 		return
 	}
 	var result protocol.Result
-	if err != nil || code != 200 || json.Unmarshal(out, &result) != nil || result.Output != t.Output || result.Bytes < 0 {
+	if code != 200 || json.Unmarshal(out, &result) != nil || result.Output != t.Output || result.Bytes < 0 {
 		http.Error(rw, "invalid engine response", http.StatusBadGateway)
 		return
 	}

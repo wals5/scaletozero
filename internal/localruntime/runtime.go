@@ -62,6 +62,18 @@ func (r *Runtime) List(ctx context.Context) ([]runtime.Instance, error) {
 	return result, nil
 }
 
+// ExitError provides a confirmed local exit status until the UID is reaped.
+// Engine output continues to go directly to stderr.
+func (r *Runtime) ExitError(instance runtime.Instance) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.workers[instance.ID]
+	if p == nil || p.instance.UID != instance.UID || !p.instance.Exited {
+		return nil
+	}
+	return p.exitErr
+}
+
 // Retrying a canceled Create joins the existing launch. The worker stays
 // discoverable by List even while its management address is still unknown.
 func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, error) {
@@ -146,17 +158,23 @@ func (r *Runtime) monitor(p *process, out io.ReadCloser) {
 	deadline.Stop()
 	out.Close()
 	r.mu.Lock()
-	p.instance.URL, p.startErr = address, err
+	p.instance.URL = address
 	if err != nil {
 		p.instance.Deleting = true
 		_ = p.cmd.Process.Kill()
+	} else {
+		close(p.ready)
 	}
-	close(p.ready)
 	r.mu.Unlock()
 
-	p.exitErr = p.cmd.Wait()
+	exitErr := p.cmd.Wait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	p.exitErr = exitErr
+	if err != nil {
+		p.startErr = fmt.Errorf("compute_ctl startup failed (%s): %w; check worker stderr", p.cmd.ProcessState, err)
+		close(p.ready)
+	}
 	p.instance.Exited = true
 	if p.instance.Deleting {
 		delete(r.workers, p.instance.ID)

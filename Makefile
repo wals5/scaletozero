@@ -29,6 +29,9 @@ e2e: build
 	python3 tests/local_e2e.py
 	python3 tests/recovery_e2e.py
 	python3 tests/engine_e2e.py
+	python3 tests/command_e2e.py
+	python3 tests/cli_e2e.py
+	python3 -B tests/oci_pack.py
 
 image: build
 	install -m 0644 "$(CA_BUNDLE)" bin/ca-certificates.crt
@@ -42,7 +45,7 @@ kind: image
 
 check: vet race e2e
 
-.PHONY: vm vm-test vm-bench vm-initrd vm-test-initrd vm-kernel
+.PHONY: oci-test vm vm-test vm-bench vm-initrd vm-test-initrd vm-kernel
 vm-kernel: bin/vm/bzImage
 
 bin/vm/bzImage: vm/guest/kernel.config vm/guest/build-kernel.sh
@@ -64,3 +67,8 @@ vm-test: vm vm-test-initrd
 STZ_WAKE_TRIALS ?= 5
 vm-bench: vm
 	STZ_WAKE_TRIALS="$(STZ_WAKE_TRIALS)" $(GO) test -count=1 -timeout=10m -v -tags=vmtest -run '^TestVM(WakeLatency|WarmPool)$$' ./cmd/scaletozero
+
+oci-test: image vm-kernel
+	python3 -B tests/oci_pack.py
+	IMAGE="$(IMAGE)" python3 -B tests/oci_container.py
+	python3 -B tests/oci_vm.py

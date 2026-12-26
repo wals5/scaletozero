@@ -59,7 +59,7 @@ Create the scratch directory with `mkdir -p ./vm-cache`, then add `--vm-snapshot
 
 **Engine requirements.** Choose an engine whose initialized state can be cloned. At readiness it must have no task-specific state, exclusive leases, outstanding external requests, unique process registrations or long-lived external connections required for correctness. Engines should establish external sessions on demand. The snapshot includes the initialized process environment and memory. Use cold boots or the warm reserve for engines that require fresh startup on every worker. There is no engine-specific checkpoint API, lazy RAM paging or durable job checkpoint.
 
-Inspect `GET /v1/vms`. The `startup` field is `cold`, `template`, `snapshot` or `fallback`. The operation is `boot` during the initial cold probe and `prepare` during image preparation or restore. A successful template activation includes `snapshot_bytes`. See the [measurements and reproducer](testing.md#wake-latency).
+Inspect `GET /v1/template` or `stz status` for the state (`off`, `empty`, `building`, `ready`, `fallback`), image size and last template failure, even at zero workers. For individual guests, inspect `GET /v1/vms`. The `startup` field is `cold`, `template`, `snapshot` or `fallback`. The operation is `boot` during the initial cold probe and `prepare` during image preparation or restore. A successful template activation includes `snapshot_bytes`. See the [measurements and reproducer](testing.md#wake-latency).
 
 ### Warm pool
 
@@ -160,7 +160,7 @@ Create a registry file on the controller. Certificate paths are relative to the 
 }
 ```
 
-Use the same controller command as above with `--vm-hosts=/etc/stz/nodes.json` in place of `--vm-accel=tcg`. The daemon selects the host accelerator. Keep the controller and its network gateway on a stable machine independent of the two compute hosts.
+Use the same controller command as above with `--vm-hosts=/etc/stz/nodes.json --engine-revision=guest-v1` in place of `--vm-accel=tcg`. Set the revision to identify your exact guest artifacts. The daemon selects its own accelerator, kernel and initramfs. Local boot flags are rejected with a remote registry. Use `stz doctor` with a [YAML pool](usage.md) to check each configured daemon before starting. Keep the controller and its network gateway on a stable machine independent of the two compute hosts.
 
 New workers try `initial` first. The optional `fallbacks` list names additional registered hosts in launch order. Each name must be unique and different from the initial host. The runtime divides the remaining 30-second creation budget among untried hosts. The first successful network attachment ends placement. If all launches fail, the job remains queued and the pool retries creation with the same worker ID.
 
@@ -168,13 +168,13 @@ Placement applies to **new VMs**. A requested migration goes only to its named t
 
 ## Inspect, resize and move
 
-Use another shell with the same API token. Submit a task, then wait for a ready worker. These examples assume a single worker. The UID guards commands against accidental application to a replacement.
+Use another Bash shell with the same API token. A new ID creates work on every run. For a longer observation window, use `/object-worker --delay=90s` when starting an example HTTP pool with a fresh database. Wait for completion before manually reducing memory. Submit a task, then wait for a ready worker. These examples assume a single worker. The UID guards commands against accidental application to a replacement.
 
 ```bash
 api=http://127.0.0.1:7070/v1
 auth="Authorization: Bearer $STZ_API_TOKEN"
 curl -fsS -H "$auth" -H 'Content-Type: application/json' \
-  -d '{"id":"vm-demo","input":"inputs/hello.txt"}' "$api/jobs"
+  -d "$(jq -nc --arg id "vm-$RANDOM-$$" '{id:$id,input:"inputs/hello.txt"}')" "$api/jobs"
 curl -fsS -H "$auth" "$api/pool"
 curl -fsS -H "$auth" "$api/vms" | jq
 ```
@@ -189,11 +189,11 @@ curl -fsS -H "$auth" -H 'Content-Type: application/json' \
   -d "$(jq -nc --arg uid "$uid" '{uid:$uid,cpus:1,memory_mib:384}')" "$vm/resize"
 ```
 
-For a pool with two registered nodes, move the worker to B. A 204 indicates a completed move. Recheck inventory after a timeout or transport error.
+For a pool with nodes A and B, move the worker to the other host. A 204 indicates a completed move. Recheck inventory after a timeout or transport error.
 
 ```bash
 curl -fsS -H "$auth" -H 'Content-Type: application/json' \
-  -d "$(jq -nc --arg uid "$uid" '{uid:$uid,target:"b"}')" "$vm/migrate"
+  -d "$(curl -fsS -H "$auth" "$api/vms" | jq -ec --arg uid "$uid" '.[] | select(.uid==$uid) | {uid:$uid,target:(if .host=="a" then "b" else "a" end)}')" "$vm/migrate"
 curl -fsS -H "$auth" "$api/vms" | jq
 ```
 

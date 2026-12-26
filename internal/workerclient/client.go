@@ -54,10 +54,17 @@ func (c *Client) call(ctx context.Context, w runtime.Instance, method, path stri
 	defer resp.Body.Close()
 	code := resp.StatusCode
 	if code != expected {
-		if task != nil && code >= 400 && code < 500 && code != 408 && code != 409 && code != 429 {
-			return fmt.Errorf("%w (HTTP %d)", protocol.ErrRejected, code)
+		var detail string
+		if task != nil {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+			if reason := protocol.FailureDetail(raw); reason != "" {
+				detail = ": " + reason
+			}
 		}
-		return fmt.Errorf("worker %s returned HTTP %d", path, code)
+		if task != nil && code >= 400 && code < 500 && code != 408 && code != 409 && code != 429 {
+			return fmt.Errorf("%w (HTTP %d)%s", protocol.ErrRejected, code, detail)
+		}
+		return fmt.Errorf("worker %s returned HTTP %d%s", path, code, detail)
 	}
 	if out == nil {
 		return nil

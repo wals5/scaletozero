@@ -25,3 +25,5 @@ jobs:
           key: guest-amd64-${{ hashFiles('vm/guest/kernel.config', 'vm/guest/build-kernel.sh') }}
       - name: Check live migration over mTLS using TCG
         run: make vm-test
+      - name: Build an offline Python image and restore it from zero
+        run: make oci-test

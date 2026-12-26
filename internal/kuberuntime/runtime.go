@@ -29,6 +29,7 @@ const (
 )
 
 type Config struct {
+	WrapperImage, Revision    string
 	Namespace, Pool, Image    string
 	TokenSecret, EngineSecret string
 	CPU, Memory               string
@@ -36,9 +37,10 @@ type Config struct {
 }
 
 type Runtime struct {
-	pods  typedcorev1.PodInterface
-	owner labels.Set
-	spec  v1.PodSpec
+	revision string
+	pods     typedcorev1.PodInterface
+	owner    labels.Set
+	spec     v1.PodSpec
 }
 
 var _ runtime.Runtime = (*Runtime)(nil)
@@ -63,7 +65,14 @@ func New(client typedcorev1.CoreV1Interface, cfg Config) (*Runtime, error) {
 	}
 	resources := v1.ResourceList{v1.ResourceCPU: cpu, v1.ResourceMemory: mem}
 	owner := labels.Set{"app.kubernetes.io/managed-by": "scaletozero", "scaletozero.io/pool": cfg.Pool}
-	return &Runtime{pods: client.Pods(cfg.Namespace), owner: owner, spec: workerSpec(cfg, resources)}, nil
+	spec := workerSpec(cfg, resources)
+	if cfg.WrapperImage != "" {
+		if strings.TrimSpace(cfg.WrapperImage) == "" {
+			return nil, errors.New("empty wrapper image")
+		}
+		injectWrapper(&spec, cfg.WrapperImage)
+	}
+	return &Runtime{pods: client.Pods(cfg.Namespace), owner: owner, spec: spec, revision: cfg.Revision}, nil
 }
 
 func workerSpec(cfg Config, resources v1.ResourceList) v1.PodSpec {
@@ -119,6 +128,9 @@ func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, erro
 		ObjectMeta: metav1.ObjectMeta{Name: id, Labels: labels.Merge(r.owner, labels.Set{workerLabel: id})},
 		Spec:       *r.spec.DeepCopy(),
 	}
+	if r.revision != "" {
+		pod.Labels[revisionLabel] = r.revision
+	}
 	c := &pod.Spec.Containers[0]
 	c.Args = append([]string{"--id=" + id}, c.Args...)
 	current, err := r.pods.Create(ctx, pod, metav1.CreateOptions{})
@@ -150,6 +162,9 @@ func (r *Runtime) List(ctx context.Context) ([]runtime.Instance, error) {
 func (r *Runtime) instance(p *v1.Pod) (runtime.Instance, error) {
 	if !r.owner.AsSelectorPreValidated().Matches(labels.Set(p.Labels)) || p.Labels[workerLabel] != p.Name || metav1.GetControllerOfNoCopy(p) != nil {
 		return runtime.Instance{}, fmt.Errorf("pod %q does not match worker identity", p.Name)
+	}
+	if r.revision != "" && p.Labels[revisionLabel] != r.revision {
+		return runtime.Instance{}, fmt.Errorf("pod %q belongs to a different engine revision. Drain the previous pool or select another --pool", p.Name)
 	}
 	instance := runtime.Instance{
 		ID: p.Name, UID: string(p.UID), Deleting: p.DeletionTimestamp != nil,

@@ -35,7 +35,7 @@ func TestFlags(t *testing.T) {
 func TestVMFlags(t *testing.T) {
 	t.Setenv("STZ_API_TOKEN", "api")
 	t.Setenv("STZ_WORKER_TOKEN", "")
-	for _, flag := range []string{"--vm-ports=9090", "--vm-ports=invalid", "--vm-env=STZ_API_TOKEN", "--vm-hosts=missing", "--vm-cpus=99"} {
+	for _, flag := range []string{"--vm-ports=9090", "--vm-ports=invalid", "--vm-env=STZ_API_TOKEN", "--vm-cpus=99"} {
 		c, err := parse([]string{"--runtime=vm", "--vm-qemu=/bin/false", "--vm-kernel=../../go.mod", "--vm-initrd=../../go.mod", "--vm-accel=tcg", flag, "--", "/object-worker"})
 		if err != nil {
 			t.Fatal(err)
