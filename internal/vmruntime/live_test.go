@@ -27,6 +27,27 @@ import (
 	"github.com/wals5/scaletozero/internal/vm/node"
 )
 
+// The supervisor may answer an independent probe while the VM runtime
+// still owns the boot operation. Wait for both before changing the guest.
+func waitForBoot(ctx context.Context, r *Runtime, guest runtime.Instance) error {
+	return poll(ctx, func() (bool, error) {
+		for _, vm := range r.Inventory() {
+			if vm.UID != guest.UID {
+				continue
+			}
+			if vm.Exited {
+				return false, fmt.Errorf("guest %s exited during boot", guest.ID)
+			}
+			if vm.Operation != "" {
+				return false, nil
+			}
+			s, err := r.worker.Status(ctx, guest)
+			return err == nil && s.Phase == protocol.Ready && !s.AdmissionBlocked, nil
+		}
+		return false, fmt.Errorf("guest %s disappeared during boot", guest.ID)
+	})
+}
+
 // No reconnect is possible on this path. A raw TCP socket must carry every
 // HTTP exchange before, during and after moving the guest between daemons.
 type sessionProbe struct {
@@ -82,10 +103,7 @@ func TestLiveMigration(t *testing.T) {
 	}
 	ready, stop := context.WithTimeout(ctx, 40*time.Second)
 	defer stop()
-	err = poll(ready, func() (bool, error) {
-		s, _ := r.worker.Status(ready, w)
-		return s.Phase == protocol.Ready, nil
-	})
+	err = waitForBoot(ready, r, w)
 	if err != nil {
 		t.Fatal("guest readiness:", err)
 	}

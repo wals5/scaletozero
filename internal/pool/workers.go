@@ -35,6 +35,14 @@ func (w *worker) warm() bool { return w.accepting() && w.fullSize() && !w.busy()
 // Give a starting or unreachable worker a bounded time to recover. After that it
 // still consumes a hard slot, but cannot satisfy demand on its own.
 func (w *worker) unavailable(now time.Time, timeout time.Duration) bool {
+	// Boot and template preparation own the guest until they finish.
+	// Preserve their elapsed time when a slow start returns to the pool.
+	if w.instance.Maintenance && w.launchedHere && w.firstReady.IsZero() {
+		if w.unavailableSince.IsZero() {
+			w.unavailableSince = now
+		}
+		return false
+	}
 	if w.ready() || w.instance.Maintenance || w.busy() || w.status.AdmissionBlocked {
 		w.unavailableSince = time.Time{}
 		return false

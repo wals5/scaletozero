@@ -30,19 +30,20 @@ var (
 )
 
 type Config struct {
-	Hosts       map[string]node.Host
-	Initial     string
-	Fallbacks   []string
-	Placement   string // ordered (default), capacity, or balance
-	QEMU        string
-	Token       string
-	Args, Env   []string
-	Ports       []int
-	CPUs        int
-	MemoryMiB   int64
-	SnapshotDir string           // optional scratch directory for one unassigned worker image
-	IdleSize    Size             // zero disables automatic standby
-	Pressure    *pressure.Policy // nil disables active resizing
+	Hosts          map[string]node.Host
+	Initial        string
+	Fallbacks      []string
+	Placement      string // ordered (default), capacity, or balance
+	QEMU           string
+	Token          string
+	Args, Env      []string
+	Ports          []int
+	CPUs           int
+	MemoryMiB      int64
+	SnapshotDir    string           // optional scratch directory for one unassigned worker image
+	StartupTimeout time.Duration    // guest startup, including template capture or restore
+	IdleSize       Size             // zero disables automatic standby
+	Pressure       *pressure.Policy // nil disables active resizing
 }
 
 type Runtime struct {
@@ -98,6 +99,12 @@ func New(cfg Config) (*Runtime, error) {
 	}
 	if err := cfg.validatePlacement(); err != nil {
 		return nil, err
+	}
+	if cfg.StartupTimeout < 0 {
+		return nil, errors.New("VM startup timeout must not be negative")
+	}
+	if cfg.StartupTimeout == 0 {
+		cfg.StartupTimeout = 90 * time.Second
 	}
 	if cfg.CPUs < 1 || cfg.CPUs > node.MaxCPUs || cfg.MemoryMiB < node.MinMemoryMiB || cfg.MemoryMiB > node.MaxMemoryMiB {
 		return nil, errors.New("VM ceiling must be 1..64 CPUs, 256..1048576 MiB")

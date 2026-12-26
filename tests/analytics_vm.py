@@ -1,0 +1,135 @@
+"""Time the first complete HTTP result from zero with real SQL engines in QEMU."""
+import argparse
+import contextlib
+from http.server import ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+from statistics import median
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from urllib.request import urlopen
+
+from analytics_e2e import EXAMPLES, Storage, pool
+from analytics_image import build
+from local_cluster import BIN
+
+
+@contextlib.contextmanager
+def guest_image(engine, image_dir):
+    if image_dir:
+        yield image_dir / f"{engine}.cpio.gz"
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        image = Path(directory) / f"{engine}.cpio.gz"
+        tag = "stz-analytics-test:" + uuid.uuid4().hex
+        build(engine, tag)
+        try:
+            subprocess.run([BIN / "stz", "image", "build", "--image", tag, "--output", image], check=True)
+        finally:
+            subprocess.run(["docker", "image", "rm", tag], check=True, stdout=subprocess.DEVNULL)
+        yield image
+
+
+def run(engine, mode, trials, store, tmp, image):
+    guest_env = {
+        "SALES_URI": "s3://warehouse/inputs/sales.csv",
+        "AWS_ENDPOINT_URL_S3": f"http://10.0.2.2:{store.server_port}",
+        "AWS_DEFAULT_REGION": "us-east-1",
+        "AWS_ACCESS_KEY_ID": "fixture",
+        "AWS_SECRET_ACCESS_KEY": "fixture",
+    }
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("STZ_", "AWS_"))}
+    env.update(guest_env)
+    yaml = (EXAMPLES / f"{engine}-vm.yaml").read_text()
+    yaml = yaml.replace(f"../../bin/vm/{engine}.cpio.gz", json.dumps(str(image.resolve(strict=True))))
+    accel = os.environ.get("STZ_TEST_ACCEL", "tcg")
+    qemu = json.dumps(os.environ.get("STZ_TEST_QEMU", "qemu-system-x86_64"))
+    yaml = yaml.replace("accel: tcg", f"accel: {accel}\n  qemu: {qemu}")
+    yaml = yaml.replace("  command:", f"  env: {json.dumps(list(guest_env))}\n  command:")
+    yaml = yaml.replace("mode: snapshot", "mode: " + mode).replace(":8080", ":0")
+    (tmp / "pool.yaml").write_text("listen: 127.0.0.1:0\n" + yaml)
+
+    def inventory():
+        with urlopen(api + "/v1/vms", timeout=10) as response:
+            return json.load(response)
+
+    store.reads = 0
+    template, size = None, 0
+    uids, initializations = set(), set()
+    times = []
+    print(f"{engine} {mode} log={tmp}/.stz/controller.log", flush=True)
+    with pool(tmp, env) as (cli, status, state):
+        api = state["URL"]
+        endpoint = status()["endpoint"]
+        cli("wait", "--zero", "--timeout", "30s")
+        for trial in range(0 if mode == "snapshot" else 1, trials + 1):
+            expected = "template" if trial == 0 else mode
+            assert not inventory() and status()["workers"] == 0
+            value = 10 + trial
+            store.sales = f"region,units\neast,{value}\nwest,8\neast,2\n".encode()
+            reads = store.reads
+            start = time.monotonic()
+            with urlopen(endpoint + "/query", timeout=1920) as response:
+                body = response.read()
+                elapsed = time.monotonic() - start
+                marker = response.headers["X-Engine-Init"]
+            vm, = inventory()
+            assert vm["startup"] == expected, vm  # a cold fallback must fail this test
+            assert vm["uid"] not in uids and marker, vm
+            uids.add(vm["uid"])
+            report = json.loads(body)
+            assert report == {"engine": engine, "units": {"east": value + 2, "west": 8}}, report
+            assert store.reads == reads + 1, "expected a single new object read"
+            if mode == "cold":
+                assert marker not in initializations and not vm.get("snapshot_bytes")
+                initializations.add(marker)
+            elif expected == "template":
+                template, size = marker, vm["snapshot_bytes"]
+                assert size > 0
+            else:
+                assert marker == template and vm["snapshot_bytes"] == size, "engine restarted"
+            print(f"{engine} {expected} trial={trial} seconds={elapsed:.3f} bytes={size} "
+                  f"init={marker} uid={vm['uid']} result={report['units']}", flush=True)
+            if trial:
+                times.append(elapsed)
+            cli("wait", "--zero", "--timeout", "60s")
+            view = status()
+            assert not inventory() and view["endpoint"] == endpoint and view["workers"] == 0
+            assert not view.get("last_launch_error"), view
+            if mode == "snapshot":
+                assert view["template"] == {"state": "ready", "bytes": size}, view
+        log = (tmp / ".stz/controller.log").read_text(errors="replace")
+        ready = [line.split()[-1] for line in log.splitlines() if line.startswith(f"Ready {engine} ")]
+        expected = initializations if mode == "cold" else {template}
+        assert len(ready) == len(expected) and set(ready) == expected, ready
+        assert store.reads == trials + int(mode == "snapshot")
+        print(f"{engine} {mode} n={trials} median_seconds={median(times):.3f}", flush=True)
+    return median(times)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=("duckdb", "spark"))
+    parser.add_argument("--trials", type=int, default=2)
+    parser.add_argument("--mode", choices=("cold", "snapshot"))
+    parser.add_argument("--image-dir", type=Path, help="reuse prebuilt ENGINE.cpio.gz files")
+    args = parser.parse_args()
+    if args.trials < 1:
+        parser.error("trials must be positive")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as store:
+        threading.Thread(target=store.serve_forever, daemon=True).start()
+        try:
+            for engine in ([args.engine] if args.engine else ["duckdb", "spark"]):
+                with guest_image(engine, args.image_dir) as image:
+                    medians = {}
+                    for mode in ([args.mode] if args.mode else ["cold", "snapshot"]):
+                        with tempfile.TemporaryDirectory() as directory:
+                            medians[mode] = run(engine, mode, args.trials, store, Path(directory), image)
+                    if not args.mode:
+                        print(f"{engine} cold/snapshot median ratio={medians['cold']/medians['snapshot']:.2f}x")
+        finally:
+            store.shutdown()

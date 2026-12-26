@@ -18,7 +18,7 @@
 | **Keep results tied to the right engine** | A database belongs to one revision. An incompatible configuration stops startup before recovery. A retry keeps the original job history. |
 | **Bring a container image** | Use a Kubernetes init container to install the wrapper or build a VM filesystem from a local Linux amd64 image. Select an explicit command in either case. |
 | **Wake on demand** | A committed submission signals the scheduler. Completion and VM readiness release waiting work without waiting for the next regular poll. |
-| **Restore a ready engine from zero** | Capture one unassigned Linux VM before its first task. Reuse its initialized engine with a new worker identity and gateway. The controller retains the file while all VMs are gone. |
+| **Restore a ready engine from zero** | Set `startup.mode: snapshot`. Capture a VM after the engine reports ready and before its first request. A new VM restores the initialized engine with a fresh worker identity and gateway. The controller retains the template at zero VMs. |
 | **Keep a warm reserve** | For latency-sensitive pools, keep extra ready VMs and replenish them as work arrives. This costs idle capacity and is off by default. |
 | **One scaling policy across engines** | The controller sees queue depth, active leases, worker readiness and available slots. The supervisor and adapters translate those signals for the scheduler. |
 | **Adapt a running VM** | Linux counters and QEMU report pressure across the guest. Add a CPU for sustained load, restore RAM quickly under pressure and require a quiet window before each reduction. Engines need no metrics adapter. |
@@ -73,6 +73,7 @@ Run `stz doctor -f compute.yaml` and `stz up -f compute.yaml`. Substitute your o
 | --- | --- |
 | A synchronous HTTP route | [Local SQLite](examples/compute.yaml), [Kubernetes Pod](deploy/service.yaml) or [VM with snapshot restore](examples/service-vm.yaml) |
 | Analytics on an S3 CSV object | [DuckDB](examples/analytics/duckdb.yaml) or [Apache Spark local](examples/analytics/spark.yaml) with [setup and queries](docs/engines/analytics.md) |
+| SQL from a VM snapshot | [DuckDB VM](examples/analytics/duckdb-vm.yaml) or [Spark VM](examples/analytics/spark-vm.yaml) with [image build and first-query timings](docs/engines/analytics.md#run-in-a-vm) |
 | A program reading stdin and writing stdout | [Python object transform](examples/local.yaml) with the batch API |
 
 See [service configuration](docs/usage.md#http-services) for HTTP, TCP and exec readiness probes, deadlines and admission limits.
@@ -134,9 +135,16 @@ Use `make vm` to build the controller, node daemon, minimal x86-64 Linux kernel 
 | `--runtime=kubernetes` | One standalone Pod per worker | Automatic worker count, fixed Pod limits and UID-checked removal |
 | `--runtime=vm` | One QEMU guest per worker, locally or through mTLS node agents | Snapshots, a warm reserve, active resizing, standby and live migration |
 
-**Choose how a VM wakes.** The default is a cold boot. To keep zero idle VMs and reuse an initialized engine, pass `--vm-snapshot-dir=/existing/scratch/directory`. The controller builds its template on first use. Check [engine compatibility](docs/vm.md#snapshot-restore) before enabling it. To keep one spare VM running, set `--vm-warm-pool=1` within the worker limit. A positive reserve prevents scale-to-zero.
+**Choose how a VM wakes.** The default is a cold boot. To keep zero idle VMs and reuse an initialized engine, set `startup.mode: snapshot` in YAML or pass `--vm-snapshot-dir=/existing/scratch/directory` to the controller. Check [engine compatibility](docs/vm.md#snapshot-restore) before enabling it. To keep one spare VM running, set `--vm-warm-pool=1` within the worker limit. A positive reserve prevents scale-to-zero.
 
-In a [five-trial QEMU TCG run](docs/testing.md#wake-latency), median time from submitting a job at zero VMs to the engine's first object read fell from **10.08 s cold to 1.95 s restored**. Both groups used the same engine and the default reconciliation interval. Run `make vm-bench` to measure your host.
+**Time from zero VMs to the first complete SQL result.** The [DuckDB and Spark services](docs/engines/analytics.md#run-in-a-vm) open a database or session and execute `SELECT 1` before answering the readiness probe. The first request waits while the controller captures this state, then queries the current object. After idle shutdown, a new VM resumes the same initialized engine and reads the object again. Restarting the controller discards the template.
+
+| Engine inside QEMU | Cold median | First request including capture | Restored median | Cold / restored |
+| --- | ---: | ---: | ---: | ---: |
+| DuckDB 1.4.3 | 43.34 s | 60.93 s | **2.86 s** | 15.17× |
+| Spark 4.0.1, `local[2]` | 453.47 s | 569.19 s | **83.66 s** | 5.42× |
+
+These [small-sample measurements](docs/engines/analytics.md#vm-time-to-first-result) used QEMU TCG software emulation on a shared host and a three-row CSV served by a local S3 fixture. DuckDB ran three trials per mode and Spark ran two. Run `make analytics-vm-test` to measure your host. The separate [object-worker benchmark](docs/testing.md#wake-latency) times the first object read.
 
 For long-running jobs, add the following flags before the engine command to enable [active VM resizing](docs/vm.md#active-vm-resizing). A worker starts at its ceiling. These settings let it shrink from 4 CPUs and 2 GiB to a floor of 1 CPU and 1 GiB when the workload permits.
 

@@ -108,10 +108,7 @@ func TestVMNodeFailures(t *testing.T) {
 	}
 	ready, stop := context.WithTimeout(ctx, 40*time.Second)
 	defer stop()
-	if err := poll(ready, func() (bool, error) {
-		s, _ := r.worker.Status(ready, w)
-		return s.Phase == protocol.Ready, nil
-	}); err != nil {
+	if err := waitForBoot(ready, r, w); err != nil {
 		t.Fatal("guest readiness:", err)
 	}
 

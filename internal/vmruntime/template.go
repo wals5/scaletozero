@@ -75,17 +75,12 @@ func (t *template) release() {
 // or a large state stream. No claim or other maintenance is allowed until both
 // the supervisor and the CPU agent have acknowledged the new identity.
 func (r *Runtime) prepareLocked(m *machine) {
-	// Cold guests cannot answer HTTP until Linux brings up the NIC. Keep
-	// their initial probe out of the pool loop. If startup takes longer
-	// than this optimization window, hand it back to ordinary observation.
-	timeout := 90 * time.Second
-	m.operation = "prepare"
 	cold := m.startup == coldBoot || m.startup == coldFallback
+	m.operation = "prepare"
 	if cold {
 		m.operation = "boot"
-		timeout = 15 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelBoot = cancel
 	// Terminal link loss must also interrupt a blocked image transfer.
 	go func() {
@@ -100,21 +95,14 @@ func (r *Runtime) prepareLocked(m *machine) {
 		defer cancel()
 		defer r.end(m)
 		if cold {
-			_ = r.waitReady(ctx, m.instance, m.gw.Done(), coldGuest)
+			// Keep the initial probe off the pool loop until the NIC is up,
+			// then hand slow engine starts back to ordinary observation.
+			probe, stop := context.WithTimeout(ctx, min(15*time.Second, r.config.StartupTimeout))
+			defer stop()
+			_ = r.waitReady(probe, m.instance, m.gw.Done(), coldGuest)
 			return
 		}
-		err := r.prepare(ctx, m)
-		r.mu.Lock()
-		if err != nil {
-			r.template.disabled = true
-			r.template.failure = err.Error()
-		} else {
-			r.template.ready = true
-			m.snapshotBytes = r.template.image.Bytes()
-		}
-		r.template.release()
-		r.mu.Unlock()
-		if err != nil {
+		if err := r.prepareTemplate(ctx, m); err != nil {
 			slog.Warn("VM template unavailable, switching to cold boot", "worker", m.instance.ID, "startup", m.startup, "error", err)
 			// Retire the failed network as well as the guest. Another claim
 			// must never inherit a half-restored machine or its port forwards.
@@ -125,7 +113,27 @@ func (r *Runtime) prepareLocked(m *machine) {
 	}()
 }
 
-func (r *Runtime) prepare(ctx context.Context, m *machine) error {
+// A template worker stays in maintenance, outside the pool's readiness
+// timeout. Apply the configured budget here, including engine initialization,
+// the snapshot transfer and verification of the new worker identity.
+func (r *Runtime) prepareTemplate(parent context.Context, m *machine) error {
+	ctx, cancel := context.WithTimeout(parent, r.config.StartupTimeout)
+	defer cancel()
+	err := r.captureOrRestore(ctx, m)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		r.template.disabled = true
+		r.template.failure = err.Error()
+	} else {
+		r.template.ready = true
+		m.snapshotBytes = r.template.image.Bytes()
+	}
+	r.template.release()
+	return err
+}
+
+func (r *Runtime) captureOrRestore(ctx context.Context, m *machine) error {
 	c := monitor(m.running)
 	t := r.template
 	if m.startup == buildTemplate {
@@ -140,8 +148,6 @@ func (r *Runtime) prepare(ctx context.Context, m *machine) error {
 	} else if err := t.image.Restore(ctx, m.running, c); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
-	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
-	defer stop()
 	if err := m.activate(ctx, t.id); err != nil {
 		return fmt.Errorf("activate: %w", err)
 	}

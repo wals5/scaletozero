@@ -1,0 +1,19 @@
+name: spark-vm
+runtime:
+  type: vm
+  accel: tcg
+  initrd: ../../bin/vm/spark.cpio.gz
+engine:
+  adapter: service
+  command: [python3, /app/server.py, spark, --port, "{port}"]
+  readiness: {http: {path: /health}}
+endpoint:
+  listen: 127.0.0.1:8080
+  protocol: http
+  waitTimeout: 16m
+  requestTimeout: 15m
+resources:
+  cpu: {max: 2}
+  memory: {max: 4Gi}
+scaling: {maxWorkers: 1, concurrency: 1, idleTimeout: 5s}
+startup: {mode: snapshot, timeout: 15m}

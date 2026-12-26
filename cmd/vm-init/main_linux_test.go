@@ -11,6 +11,23 @@ import (
 	"github.com/wals5/scaletozero/internal/vm/guest"
 )
 
+func TestDescriptorLinks(t *testing.T) {
+	dir := t.TempDir()
+	if err := descriptorLinks(dir); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		"fd": "/proc/self/fd", "stdin": "fd/0", "stdout": "fd/1", "stderr": "fd/2",
+	} {
+		if got, err := os.Readlink(filepath.Join(dir, name)); err != nil || got != want {
+			t.Errorf("link %s = %q, %v, want %q", name, got, err, want)
+		}
+	}
+	if err := descriptorLinks(dir); !os.IsExist(err) {
+		t.Fatalf("expected duplicate descriptor link error, got %v", err)
+	}
+}
+
 func TestBootConfig(t *testing.T) {
 	raw := `{"id":"guest","token":"private","args":["--listen=:9090","--","/engine","--id=app"],"env":["APP_OPT=x=y"]}`
 	c, err := parseConfig([]byte(raw))

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/runtime"
 	"github.com/wals5/scaletozero/internal/testutil/vmnodes"
 	"github.com/wals5/scaletozero/internal/vm/network"
 )
@@ -62,12 +63,10 @@ func TestVMLeaseIsolation(t *testing.T) {
 			seen[addr] = true
 		}
 	}
-	if err := poll(ctx, func() (bool, error) {
-		one, _ := r.worker.Status(ctx, first)
-		two, _ := r.worker.Status(ctx, second)
-		return one.Phase == protocol.Ready && two.Phase == protocol.Ready, nil
-	}); err != nil {
-		t.Fatal("two guest readiness:", err)
+	for _, guest := range []runtime.Instance{first, second} {
+		if err := waitForBoot(ctx, r, guest); err != nil {
+			t.Fatal("guest readiness:", err)
+		}
 	}
 
 	if err := r.CancelPending(ctx, second); err == nil {

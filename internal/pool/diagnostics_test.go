@@ -192,6 +192,26 @@ func TestImmediateExitThenVMPreparation(t *testing.T) {
 	}
 }
 
+func TestBootHandoffPreservesStartupBudget(t *testing.T) {
+	f := setup(t, 1, 1)
+	f.runtime = &bootInventory{inventory: f.rt}
+	f.ctl.status.Phase = protocol.Starting
+	f.enqueue("waiting")
+	f.tick(0)
+	f.tick(1)
+	f.tick(15)
+	f.rt.items[0].Maintenance = false
+	f.tick(16)
+	f.tick(60)
+	if f.ctl.drains != 0 || f.Snapshot().Starting != 1 {
+		t.Fatal("retired a guest before the readiness deadline", f.Snapshot())
+	}
+	f.tick(61)
+	if f.ctl.drains != 1 || f.ctl.stops != 1 {
+		t.Fatal("handoff granted another startup timeout", f.Snapshot())
+	}
+}
+
 func TestStuckKnownIdleStartupReleasesFullPoolThroughDrain(t *testing.T) {
 	f := setup(t, 1, 1)
 	f.rt.Create(f.ctx, "stuck")

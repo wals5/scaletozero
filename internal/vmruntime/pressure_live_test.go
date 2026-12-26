@@ -85,10 +85,7 @@ func TestActiveReclaimRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := poll(ctx, func() (bool, error) {
-		s, _ := r.worker.Status(ctx, w)
-		return s.Phase == protocol.Ready, nil
-	}); err != nil {
+	if err := waitForBoot(ctx, r, w); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)

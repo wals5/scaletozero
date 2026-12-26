@@ -37,6 +37,14 @@ func boot() error {
 			return fmt.Errorf("mount %s: %w", fs.path, err)
 		}
 	}
+	// A fresh devtmpfs lacks the standard descriptor paths used by
+	// shell launchers and process substitution.
+	if err := descriptorLinks("/dev"); err != nil {
+		return err
+	}
+	if err := syscall.Sethostname([]byte("localhost")); err != nil {
+		return fmt.Errorf("set guest hostname: %w", err)
+	}
 	raw, err := os.ReadFile("/sys/firmware/qemu_fw_cfg/by_name/opt/stz/config/raw")
 	if err != nil {
 		return err
@@ -56,6 +64,17 @@ func boot() error {
 	defer server.Close()
 	go func() { _ = server.Serve(ln) }()
 	return supervise(cfg)
+}
+
+func descriptorLinks(dir string) error {
+	for name, target := range map[string]string{
+		"fd": "/proc/self/fd", "stdin": "fd/0", "stdout": "fd/1", "stderr": "fd/2",
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func parseConfig(raw []byte) (guest.Config, error) {

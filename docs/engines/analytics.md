@@ -2,7 +2,7 @@
 
 [DuckDB pool](../../examples/analytics/duckdb.yaml) · [Spark pool](../../examples/analytics/spark.yaml) · [Python service](../../examples/analytics/server.py) · [Pool operations](../usage.md)
 
-Both examples expose `GET /query` at the same URL. The first request starts a worker and waits for the engine to initialize. A query sums units by region. After five idle seconds the worker shuts down. The next request starts a fresh process.
+Both examples expose `GET /query` at the same URL and sum units by region. The first request starts a worker and waits for the engine to initialize. After five idle seconds the worker shuts down. The next request starts a fresh process locally or [restores an initialized VM](#run-in-a-vm).
 
 ## Run locally
 
@@ -42,6 +42,33 @@ stz down
 
 The Spark response reports `"engine": "spark"` with the same totals. The service runs PySpark in `local[2]` mode. Its driver and local execution threads share one machine and disappear together. [Distributed Spark scheduling](spark.md) is a separate design.
 
+## Run in a VM
+
+Use [DuckDB VM](../../examples/analytics/duckdb-vm.yaml) or [Spark VM](../../examples/analytics/spark-vm.yaml). On a Linux x86-64 host, install the [kernel and QEMU tools](../vm.md#build-the-guest), Docker and `ldd`. Activate the Python environment above with the full requirements installed. Spark also needs a local Java runtime. The [example builder](../../tests/analytics_image.py) packages the installed CPython, selected libraries, application and, for Spark, Java and its launcher tools into a local image. It was tested on Debian 13 with Python 3.12 and OpenJDK 21.
+
+Run these commands at the repository root. Set `engine=spark` to run Spark instead. Image preparation is a one-time operation per build. Use a fresh output path for a new build and update `runtime.initrd` accordingly.
+
+```bash
+make build vm-kernel
+export PATH="$PWD/bin:$PATH"
+engine=duckdb
+python3 -B tests/analytics_image.py "$engine" "stz-$engine:demo"
+stz image build --image "stz-$engine:demo" --output "bin/vm/$engine.cpio.gz"
+
+stz up -f "examples/analytics/$engine-vm.yaml"
+curl -fsi http://127.0.0.1:8080/query
+stz wait --zero --timeout 60s
+stz status
+curl -fsi http://127.0.0.1:8080/query
+stz down
+```
+
+The first request pays for initialization and template capture. The service opens an in-memory DuckDB database or a local Spark session, executes `SELECT 1` and prepares the S3 client if configured. Only then does it listen for `/health`. The standard service adapter keeps admission closed while the VM runtime saves the initialized guest. No application data has been requested at this point.
+
+At zero, the controller holds a [temporary VM image](../vm.md#snapshot-restore) and the proxy still listens. The second request restores that image into a new VM. The example's `X-Engine-Init` header stays the same across restores. Each worker UID changes. The controller has no SQL or engine-specific startup hooks. Set `startup.mode` to `cold` to force a fresh initialization on every wake. Stopping the controller discards the template.
+
+Both YAML files select QEMU TCG so the example runs without KVM. Allow several minutes for Spark under emulation. The 2-vCPU guests use 1 GiB for DuckDB and 4 GiB for Spark. Allow extra host disk space for Docker, the packed guest, temporary build files and the snapshot.
+
 ## Read an S3 object
 
 Place a UTF-8 CSV with header `region,units` and integer counts in a readable bucket. Install `boto3` from the requirements above. Set `SALES_URI` and configure standard AWS SDK credentials and region **before** starting a pool. For an S3-compatible store also set `AWS_ENDPOINT_URL_S3` to the service origin.
@@ -54,7 +81,13 @@ stz down
 unset SALES_URI
 ```
 
-Both engines use the same data path. Each request streams one object through boto3 to a temporary CSV, computes the report and discards the cached copy. Budget scratch space for the file and any engine spill. The response goes directly to the caller. No SQL service or distributed file system is required. The demo accepts one object per query and a fixed aggregation. For a custom report, change the query in `server.py` and restart the pool.
+**For a VM**, the default YAML reads the bundled CSV. To select S3, also add the following list under the existing `engine` section before starting the pool. Export each listed variable on the host. Omit `AWS_ENDPOINT_URL_S3` for the default AWS endpoint. Include `AWS_SESSION_TOKEN` when using session credentials. The VM needs a guest-reachable endpoint. The tests reach a host loopback fixture via `10.0.2.2`.
+
+```yaml
+  env: [SALES_URI, AWS_DEFAULT_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL_S3]
+```
+
+Both engines use the same data path. Each request streams one object through boto3 to a temporary CSV, computes the report and discards the cached copy. Budget scratch space for the file and any engine spill. The response goes directly to the caller. No SQL service or distributed file system is required. The demo accepts one object per query and a fixed aggregation. For a custom report, change the query in `server.py`, rebuild the guest if using a VM and restart the pool.
 
 ## Verify the integration
 
@@ -62,13 +95,38 @@ Run `make analytics-test` with the full environment active. The [test](../../tes
 
 The application has no ScaleToZero dependency. To debug it directly, run `python3 examples/analytics/server.py duckdb --port 8000` and request `http://127.0.0.1:8000/query`. In managed mode `compute_ctl` supplies the port via the `{port}` argument and probes `/health`.
 
-### Time to the first result
+### Local time to first result
 
 One run of `make analytics-test` gave the following times from sending `GET /query` at zero workers to receiving and decoding the complete report. Each query started a fresh process. Between wakes the test changed the CSV, increasing the east total from 12 to 22.
 
 | Local engine | First wake | Second wake |
 | --- | ---: | ---: |
-| DuckDB 1.4.3 | 1.38 s | 2.11 s |
-| PySpark 4.0.1, `local[2]` | 28.81 s | 24.41 s |
+| DuckDB 1.4.3 | 1.43 s | 0.84 s |
+| PySpark 4.0.1, `local[2]` | 28.58 s | 45.13 s |
 
 These are individual observations on a shared Linux host with a four-core quota, Python 3.12, OpenJDK 21 and a three-row CSV served over loopback. The times include engine initialization, object download and aggregation. Both Spark wakes include a fresh JVM. Set client and startup deadlines with enough room for your own workload. The [VM snapshot benchmark](../testing.md#wake-latency) uses a different engine and timing boundary.
+
+### VM time to first result
+
+Run `make analytics-vm-test` in the same activated environment with the VM prerequisites above. It builds temporary images, runs both modes of each engine and removes the temporary tags and guest files. The default is two measured wakes per mode. For one engine or an existing build, use the [benchmark](../../tests/analytics_vm.py) directly.
+
+```bash
+make build vm-kernel
+python3 -B tests/analytics_vm.py --engine duckdb --trials 3
+python3 -B tests/analytics_vm.py --engine spark --image-dir bin/vm --trials 2
+```
+
+The timer starts when the client issues `GET /query` against an empty pool and stops after the complete HTTP body arrives. It includes admission, VM creation, boot or restore, readiness, the S3 download, SQL execution and the response. Image packaging, controller startup, client JSON validation and the idle interval are outside the timer. The first snapshot-enabled request includes both template creation and query execution. It is reported separately and excluded from the restore median.
+
+Each trial starts with a live controller, a stable proxy URL and zero VMs. The fixture changes the CSV before each request. The test checks one fresh object read, the new totals, a new VM UID and the actual startup mode. A cold fallback fails the restore test. Each cold launch must return a new initialization marker. Restores must reuse the marker and template size from the first request.
+
+| Engine | Cold trials (s) | Cold median (s) | First request with capture (s) | Restore trials (s) | Restore median (s) | Cold / restored |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| DuckDB 1.4.3 | 59.779, 38.205, 43.342 | 43.342 | 60.928 | 2.724, 3.955, 2.858 | 2.858 | 15.17× |
+| Spark 4.0.1, `local[2]` | 458.603, 448.343 | 453.473 | 569.185 | 99.701, 67.616 | 83.658 | 5.42× |
+
+The first snapshot-enabled request returned an east total of 12. Subsequent restores returned 13 and 14 for both engines, then 15 for DuckDB. West stayed at 8. The controller retained 285,610,001 bytes for DuckDB and 1,798,857,095 bytes for Spark at zero workers. Spark still pays for restoring the guest and executing the first CSV scan, grouping and sort in the resumed JVM.
+
+**Test environment.** Both modes used the same packed guest per engine, Linux 6.12.60, Python 3.12, boto3 1.42.20 and QEMU 10.0.13 with single-threaded TCG. Spark used OpenJDK 21. The local S3 fixture served a three-row CSV over the VM gateway. The host had a four-core quota and no accessible KVM device. The Spark groups ran concurrently on separate CPU sets. Other tests shared the host. These small samples show the behavior under emulation. They cannot predict KVM latency, production storage costs or tail latency.
+
+The script runs modes sequentially by default. Select `--mode cold` or `--mode snapshot` for an independent run. Use `STZ_TEST_ACCEL=kvm` on a host with KVM access or `STZ_TEST_QEMU` for a specific QEMU binary.

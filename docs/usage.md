@@ -20,7 +20,7 @@ The application listener defaults to `127.0.0.1:8080`. A request to any applicat
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `startup.timeout` | 1m | A stalled worker gets a bounded readiness window. The pool can retire a confirmed inactive launch, an unstarted Pod or a VM with no dispatch history and no direct port forwards. A missing activity report alone cannot authorize removal. |
+| `startup.timeout` | 1m | Time allowed for readiness. VM snapshot launches must also finish capture or restore and activation within this budget. The pool can retire a confirmed inactive launch, an unstarted Pod or a VM with no dispatch history and no direct port forwards. A missing activity report alone cannot authorize removal. |
 | `endpoint.maxPending` | 256 | Limit on requests waiting for a slot. Overflow returns 429. |
 | `endpoint.waitTimeout` | `startup.timeout` | Time allowed for admission, including a cold start. Expiry returns 504. Detected disconnects remove waiting requests. Streaming an unread body can delay detection. |
 | `endpoint.requestTimeout` | 30m | Time allowed for accepted work at the supervisor. A timeout before response headers returns 504. A failed stream may end early. |

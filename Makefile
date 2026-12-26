@@ -74,6 +74,9 @@ oci-test: image vm-kernel
 	IMAGE="$(IMAGE)" python3 -B tests/oci_container.py
 	python3 -B tests/oci_vm.py
 
-.PHONY: analytics-test
+.PHONY: analytics-test analytics-vm-test
 analytics-test: build
 	python3 -B tests/analytics_e2e.py
+
+analytics-vm-test: build vm-kernel
+	python3 -B tests/analytics_vm.py

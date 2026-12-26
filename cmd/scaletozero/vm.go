@@ -80,7 +80,8 @@ func (v vmFlags) validateOptions(flags *flag.FlagSet, backend string, standbyAft
 
 func (c config) virtualMachines() (*vmruntime.Runtime, error) {
 	v := c.vm
-	cfg := vmruntime.Config{SnapshotDir: v.snapshotDir, QEMU: v.local.QEMU, Token: c.workerToken, Args: c.workerArgs(":9090"),
+	cfg := vmruntime.Config{SnapshotDir: v.snapshotDir, StartupTimeout: c.policy.StartupTimeout,
+		QEMU: v.local.QEMU, Token: c.workerToken, Args: c.workerArgs(":9090"),
 		CPUs: v.cpus, MemoryMiB: v.memory, Hosts: map[string]node.Host{}}
 	if v.auto {
 		cfg.Pressure = &v.pressure

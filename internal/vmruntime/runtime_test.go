@@ -29,7 +29,7 @@ func TestConfiguration(t *testing.T) {
 	cfg := Config{Hosts: map[string]node.Host{"local": node.Local{}}, Initial: "local", QEMU: "/bin/false", Token: "test", Args: []string{"--", "/engine"}, CPUs: 2, MemoryMiB: 512}
 	for _, change := range []func(*Config){
 		func(c *Config) { c.CPUs = 65 }, func(c *Config) { c.MemoryMiB = 128 }, func(c *Config) { c.Token = "" },
-		func(c *Config) { c.Initial = "absent" }, func(c *Config) { c.Ports = []int{9090} },
+		func(c *Config) { c.StartupTimeout = -time.Second }, func(c *Config) { c.Initial = "absent" }, func(c *Config) { c.Ports = []int{9090} },
 		func(c *Config) { c.Ports = []int{8080, 8080} },
 	} {
 		bad := cfg
@@ -41,6 +41,9 @@ func TestConfiguration(t *testing.T) {
 	r, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if r.config.StartupTimeout != 90*time.Second {
+		t.Fatal("unexpected direct-runtime startup default", r.config.StartupTimeout)
 	}
 	if _, err := r.Create(t.Context(), "bad/id"); !errors.Is(err, ErrTarget) {
 		t.Fatal(err)

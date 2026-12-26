@@ -2,6 +2,8 @@ package vmruntime
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wals5/scaletozero/internal/protocol"
 	"github.com/wals5/scaletozero/internal/runtime"
 	"github.com/wals5/scaletozero/internal/vm/guest"
 	"github.com/wals5/scaletozero/internal/vm/node"
@@ -133,5 +136,70 @@ func TestActivatedGuestAllowsSlowFirstProbe(t *testing.T) {
 	i := runtime.Instance{ID: "clone", URL: srv.URL}
 	if err := r.waitReady(ctx, i, nil, activatedGuest); err != nil || calls.Load() != 1 {
 		t.Fatal("repeated a healthy activation probe", err, calls.Load())
+	}
+}
+
+// The pool does not poll a worker during template creation. A reachable
+// supervisor with a still-starting engine must not pin that slot indefinitely.
+func TestTemplateReadinessTimeoutDisablesCapture(t *testing.T) {
+	r, err := New(Config{Hosts: map[string]node.Host{"host": node.Local{}}, Initial: "host", QEMU: "qemu",
+		Token: "worker", Args: []string{"--", "engine"}, CPUs: 1, MemoryMiB: 512,
+		SnapshotDir: t.TempDir(), StartupTimeout: 250 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	_, m := testMachine()
+	m.startup = r.template.plan(&m.spec)
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		probes.Add(1)
+		id := req.Header.Get(protocol.WorkerIDHeader)
+		if id != m.spec.Guest.ID || id == m.instance.ID {
+			t.Error("probed the wrong template identity", id)
+		}
+		_ = json.NewEncoder(w).Encode(protocol.Status{ID: id, Slots: 1, Phase: protocol.Starting, Active: new(int), AdmissionBlocked: true})
+	}))
+	defer srv.Close()
+	m.instance.URL = srv.URL
+	parent, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	err = r.prepareTemplate(parent, m)
+	if !errors.Is(err, context.DeadlineExceeded) || parent.Err() != nil || probes.Load() == 0 {
+		t.Fatal("did not apply configured startup timeout", err, parent.Err(), probes.Load())
+	}
+	status := r.TemplateStatus()
+	if status.State != "fallback" || status.Error != err.Error() || status.Bytes != 0 ||
+		r.template.image != nil || r.template.users != 0 || m.snapshotBytes != 0 {
+		t.Fatal("failed capture retained or published a template", status)
+	}
+	if mode := r.template.plan(&node.Spec{}); mode != coldFallback {
+		t.Fatal("next launch must boot cold", mode)
+	}
+}
+
+func TestTemplateReadinessRequiresPristineEngine(t *testing.T) {
+	for name, change := range map[string]func(*protocol.Status){
+		"active":          func(s *protocol.Status) { *s.Active = 1 },
+		"unknown":         func(s *protocol.Status) { s.Active = nil },
+		"previously used": func(s *protocol.Status) { s.Admissions = 1 },
+		"open gate":       func(s *protocol.Status) { s.AdmissionBlocked = false },
+		"draining":        func(s *protocol.Status) { s.Phase = protocol.Draining },
+	} {
+		t.Run(name, func(t *testing.T) {
+			status := protocol.Status{ID: "unused", Phase: protocol.Ready, Active: new(int), Slots: 1, AdmissionBlocked: true}
+			change(&status)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(status)
+			}))
+			defer srv.Close()
+			r := &Runtime{worker: workerclient.New("worker", time.Second)}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := r.waitReady(ctx, runtime.Instance{ID: status.ID, URL: srv.URL}, nil, unassignedGuest)
+			if err == nil || ctx.Err() != nil {
+				t.Fatal("invalid template must fail before capture", err)
+			}
+		})
 	}
 }
