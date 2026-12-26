@@ -39,3 +39,9 @@ type DispatchGuard interface {
 type Notifier interface {
 	Changes() <-chan struct{}
 }
+
+// PendingCanceler can withdraw a failed launch only if the runtime can
+// independently prove this exact worker has never accepted work.
+type PendingCanceler interface {
+	CancelPending(context.Context, Instance) error
+}

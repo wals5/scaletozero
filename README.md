@@ -1,10 +1,10 @@
 # ScaleToZero
 
-**Run a stateless command or HTTP service on demand.** Supply a program that reads stdin and writes stdout, or bring a service with a synchronous HTTP endpoint. ScaleToZero starts compute on demand, publishes one result per job and removes idle workers. The controller stays online while compute is at zero. Use ordinary processes, Kubernetes Pods or Linux VMs with snapshot restore, live CPU and memory adjustments and TCP-preserving migration.
+**Keep one URL and run compute only when requests arrive.** Point ScaleToZero at a stateless HTTP application. The first request starts a worker, waits for readiness and reaches the original route. Idle workers exit. The next request wakes a new worker at the same URL. The controller includes the proxy and stays online at zero workers.
 
-**Try it on Linux** with `make build && bin/stz demo`. [Run your own program](#quick-start) · [Operate a pool](docs/usage.md) · [Build a VM from a Docker image](docs/oci.md)
+[Try it with curl](#quick-start) · [Query S3 with DuckDB or Spark](docs/engines/analytics.md) · [Run batch jobs](#run-a-python-command) · [Deploy on Kubernetes](internal/kuberuntime/README.md#run-an-http-service) · [Use a VM snapshot](docs/oci.md#serve-http-from-a-local-image)
 
-[![The CLI validates YAML and the controller matches engine revisions. Queue events wake workers. The supervisor runs an HTTP service or a command through stdin and stdout. Workers access storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits one result and the controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
+[![The built-in proxy leases a live HTTP slot. The job API queues durable attempts. Both wake the same kind of worker pool. The supervisor launches the engine and tracks activity. Workers access storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits one result and the controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
 
 [Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md)
 
@@ -12,7 +12,9 @@
 
 | Capability | How it works |
 | --- | --- |
-| **Use an existing program** | The command adapter streams an input object to stdin, stages stdout and publishes it on success. An HTTP service can stay resident across tasks. |
+| **Serve ordinary HTTP** | Keep application paths, request bodies and streaming responses. The built-in proxy waits for a ready slot and never replays a forwarded request. |
+| **See why compute is still running** | `stz status` reports active work, pending launches, drain, uncertain activity or time to idle expiry. `stz wait --zero` checks that workers have actually disappeared. |
+| **Use an existing program** | The command adapter streams an input object to stdin, stages stdout and publishes it on success. A synchronous job engine can stay resident across tasks. |
 | **Keep results tied to the right engine** | A database belongs to one revision. An incompatible configuration stops startup before recovery. A retry keeps the original job history. |
 | **Bring a container image** | Use a Kubernetes init container to install the wrapper or build a VM filesystem from a local Linux amd64 image. Select an explicit command in either case. |
 | **Wake on demand** | A committed submission signals the scheduler. Completion and VM readiness release waiting work without waiting for the next regular poll. |
@@ -23,20 +25,57 @@
 | **Safe scale-in** | A blocked read still counts as active work. A lost activity sample resets the idle interval. The supervisor fences new work before it confirms drain. |
 | **Move a running VM** | Keep the gateway, TCP forwards and outbound NAT mappings in place. Move the Linux TCP stack with guest memory, then switch the active virtual NIC. |
 | **Stand by between jobs** | Opt into a smaller idle VM. The pool verifies online CPUs and balloon memory before assigning new work. The original idle deadline still controls scale-to-zero. |
-| **Recover from a lost host** | Configure fallback nodes for new VMs. If a live node disappears, retry unfinished work on a fresh worker with a new output key. |
+| **Place and move VMs** | Optionally reserve peak CPU and memory on each host, place new workers by available capacity and move a busy VM away from a pressured host. |
+| **Recover a queued job** | Configure fallback nodes for new VMs. If a live node disappears, retry unfinished jobs on a fresh worker with a new output key. Live HTTP exchanges fail on host loss. |
 | **Recoverable results** | Every attempt writes a unique object. A transaction selects one result for the job, even when an earlier attempt responds late. |
 | **Disposable compute** | An engine can restart with an empty cache. Only the controller database and object store must survive worker removal. |
 
-This first implementation manages **one pool of interchangeable, synchronous workers per controller**. It includes a streaming object transform as a working example. An engine with its own scheduler or asynchronous job API needs an adapter. [Native Spark scheduling](docs/engines/spark.md) and a highly available controller remain design work.
+Each controller manages **one pool of interchangeable, synchronous workers**. Choose a live service or a durable batch queue. A service has no job database. A job pool stores the queue and result pointers on disk. The [Spark example](docs/engines/analytics.md) runs a local driver. [Distributed Spark scheduling](docs/engines/spark.md) and controller high availability remain outside this implementation.
 
 ## Quick start
 
-On Linux with Go 1.24+, Make and GNU `tr`, run the self-contained demo. It starts a temporary local pool, verifies the transformed bytes, waits for zero workers, wakes a different worker and cleans up. No cluster, Docker daemon or cloud account is required.
+On Linux with Go 1.24+, Make, curl and Python 3.9+ with SQLite, run the following from the repository root. The [sample HTTP program](examples/query.py) accepts a port argument. It has no ScaleToZero imports. No cluster, Docker daemon or external database is needed.
 
 ```bash
 make build
-bin/stz demo
+export PATH="$PWD/bin:$PATH"
+stz up -f examples/compute.yaml
+curl -fsS http://localhost:8080/query
+stz wait --zero --timeout 30s
+stz status
+curl -fsS -d '[3,5]' http://localhost:8080/query
+stz wait --zero --timeout 30s
+stz down
 ```
+
+The first response is `42`. At zero, the listener is still available on port 8080. The second request starts a new worker and returns `8`. Stopping the controller with `stz down` closes the listener. For a self-contained command demo using GNU `tr`, run `bin/stz demo`.
+
+### Serve your own application
+
+Place a `compute.yaml` next to the executable or script. The [example](examples/compute.yaml) uses these settings.
+
+```yaml
+name: query
+runtime: {type: local}
+engine:
+  adapter: service
+  command: [python3, query.py, "{port}"]
+  readiness:
+    http: {path: /health}
+endpoint: {protocol: http, listen: "127.0.0.1:8080"}
+scaling: {maxWorkers: 2, concurrency: 4, idleTimeout: 5s}
+startup: {timeout: 30s}
+```
+
+Run `stz doctor -f compute.yaml` and `stz up -f compute.yaml`. Substitute your own foreground command. Use `{port}` for an allocated port or set `engine.port` for an application with a fixed port. The proxy uses a separate listener from the management API. Keep health checks on the management listener so they do not wake compute.
+
+| What to run | Working example |
+| --- | --- |
+| A synchronous HTTP route | [Local SQLite](examples/compute.yaml), [Kubernetes Pod](deploy/service.yaml) or [VM with snapshot restore](examples/service-vm.yaml) |
+| Analytics on an S3 CSV object | [DuckDB](examples/analytics/duckdb.yaml) or [Apache Spark local](examples/analytics/spark.yaml) with [setup and queries](docs/engines/analytics.md) |
+| A program reading stdin and writing stdout | [Python object transform](examples/local.yaml) with the batch API |
+
+See [service configuration](docs/usage.md#http-services) for HTTP, TCP and exec readiness probes, deadlines and admission limits.
 
 ### Run a Python command
 
@@ -49,7 +88,7 @@ stz up -f examples/local.yaml
 stz submit inputs/hello.txt --wait
 stz jobs
 stz status
-sleep 7
+stz wait --zero --timeout 30s
 stz status
 stz submit inputs/hello.txt --wait
 stz events
@@ -77,11 +116,13 @@ Place input files in `inputs/` beside the YAML file. Run `stz doctor` and `stz u
 
 ### S3 and Kubernetes
 
-For a command, set `storage.type: s3` in YAML or omit `--command-root`. For the sample HTTP worker, omit its `--root` argument. The example engine needs `STZ_S3_ENDPOINT` (an HTTP or HTTPS origin), `STZ_S3_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. It accepts `AWS_SESSION_TOKEN` and defaults `STZ_S3_REGION` to `us-east-1`. Grant read access to `inputs/` and conditional writes to `results/`. Use immutable input keys. The example accepts objects up to 5 GiB and supports `--operation=uppercase` (ASCII) or `--operation=copy`.
+For a command, set `storage.type: s3` in YAML or omit `--command-root`. For the sample HTTP job worker, omit its `--root` argument. The example engine needs `STZ_S3_ENDPOINT` (an HTTP or HTTPS origin), `STZ_S3_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. It accepts `AWS_SESSION_TOKEN` and defaults `STZ_S3_REGION` to `us-east-1`. Grant read access to `inputs/` and conditional writes to `results/`. Use immutable input keys. The example accepts objects up to 5 GiB and supports `--operation=uppercase` (ASCII) or `--operation=copy`.
 
-Use `--wrapper-image=scaletozero:dev` to install the wrapper into a shared volume before an ordinary engine container starts. For Kubernetes, run `make image`, make the image available on cluster nodes, and follow the [deployment guide](internal/kuberuntime/README.md) before applying [the manifest](deploy/kubernetes.yaml). The controller uses a PVC for queue metadata. Worker Pods run as non-root with a read-only root filesystem and memory-backed scratch space.
+Use `--wrapper-image=scaletozero:dev` to install the wrapper into a shared volume before an ordinary engine container starts. For Kubernetes, run `make image`, make the image available on cluster nodes, and follow the [deployment guide](internal/kuberuntime/README.md) before applying [the manifest](deploy/kubernetes.yaml). A job controller uses a PVC for queue metadata. The [HTTP service deployment](deploy/service.yaml) needs no queue volume. Worker Pods run as non-root with a read-only root filesystem and memory-backed scratch space.
 
 ### Virtual machines
+
+For the same `/query` example in a VM, [build the image and launch a service](docs/oci.md#serve-http-from-a-local-image). The local controller can package `engine.image` once at startup. Each wake reuses the guest artifact.
 
 Use the [Docker image guide](docs/oci.md) to package a Python interpreter and script, then launch [the VM example](examples/vm.yaml) with `stz up -f examples/vm.yaml`. The guest starts its own kernel and uses an explicit engine command.
 
@@ -95,7 +136,7 @@ Use `make vm` to build the controller, node daemon, minimal x86-64 Linux kernel 
 
 **Choose how a VM wakes.** The default is a cold boot. To keep zero idle VMs and reuse an initialized engine, pass `--vm-snapshot-dir=/existing/scratch/directory`. The controller builds its template on first use. Check [engine compatibility](docs/vm.md#snapshot-restore) before enabling it. To keep one spare VM running, set `--vm-warm-pool=1` within the worker limit. A positive reserve prevents scale-to-zero.
 
-In a [five-trial QEMU TCG run](docs/testing.md#wake-latency), median time from submitting a job at zero VMs to the engine's first object read fell from **3.45 s cold to 1.13 s restored**. Both groups used the same engine and the default reconciliation interval. Run `make vm-bench` to measure your host.
+In a [five-trial QEMU TCG run](docs/testing.md#wake-latency), median time from submitting a job at zero VMs to the engine's first object read fell from **10.08 s cold to 1.95 s restored**. Both groups used the same engine and the default reconciliation interval. Run `make vm-bench` to measure your host.
 
 For long-running jobs, add the following flags before the engine command to enable [active VM resizing](docs/vm.md#active-vm-resizing). A worker starts at its ceiling. These settings let it shrink from 4 CPUs and 2 GiB to a floor of 1 CPU and 1 GiB when the workload permits.
 
@@ -114,7 +155,9 @@ With two VM hosts, `POST /v1/vms/{id}/migrate` moves a running guest. `POST /v1/
 
 ## Job API
 
-The API binds to `127.0.0.1:7070` by default. Set `STZ_API_TOKEN` to require `Authorization: Bearer <token>` on every endpoint except `GET /healthz`. A non-loopback listener requires this token. Use a trusted private network and provide TLS at the network boundary. A separate `STZ_WORKER_TOKEN` authenticates management traffic. The local runtime generates a worker token when unset.
+Job operations apply to `command` and `http` pools. A `service` pool returns 409 for job operations and accepts ordinary HTTP on its own listener. Both modes support `GET /v1/pool` and the applicable VM routes.
+
+The management API binds to `127.0.0.1:7070` by default. Set `STZ_API_TOKEN` to require `Authorization: Bearer <token>` on every endpoint except `GET /healthz`. A non-loopback listener requires this token. Use a trusted private network and provide TLS at the network boundary. A separate `STZ_WORKER_TOKEN` authenticates management traffic. The local runtime generates a worker token when unset.
 
 | Operation | Response |
 | --- | --- |
@@ -133,9 +176,11 @@ Job IDs match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Submit a relative key under `inp
 
 ## Engine contract
 
+**HTTP service.** Use `--adapter=service --endpoint=127.0.0.1:8080` for an ordinary HTTP application. The engine owns its routes and payloads. Work must finish with the response. HTTP 202, protocol upgrades, tunnels, detached work and durable sessions are unsupported. Use a synchronous adapter for engines with independent background tasks.
+
 **Command.** Use `--adapter=command` for a foreground program. Each assignment starts a fresh process. The [adapter](internal/commandadapter/README.md) streams one input to stdin and stores stdout after a successful exit. Each object is limited to 5 GiB. Size temporary space for concurrent outputs. A VM snapshot warms the adapter and guest, while the command still starts per job. Use stderr for logs.
 
-**HTTP (default).** Pass the engine command and arguments after `--`. The supervisor executes the argument vector directly and sets `STZ_ENGINE_ADDR` to an allocated loopback address. The child must bind that address and accept these operations. Configure the paths with `--ready-path`, `--work-path` and `--drain-path`.
+**HTTP job (default).** Pass the engine command and arguments after `--`. The supervisor executes the argument vector directly and sets `STZ_ENGINE_ADDR` to an allocated loopback address. The child must bind that address and accept these operations. Configure the paths with `--ready-path`, `--work-path` and `--drain-path`.
 
 | Engine endpoint | Required behavior |
 | --- | --- |
@@ -158,17 +203,19 @@ A task and its matching response look like this.
 {"output":"results/hello/0123456789abcdef01234567/data","bytes":14}
 ```
 
-Every assignment must pass through `compute_ctl`. A request that only starts background work needs a synchronous adapter that waits for completion. An HTTP 202 or a lost engine connection leaves activity unknown and closes admission. Without positive drain evidence that worker can occupy a slot until an operator resolves it. The engine must also handle SIGTERM and tolerate re-execution.
+Every assignment must pass through `compute_ctl`. A request that only starts background work needs a synchronous adapter that waits for completion. For HTTP jobs, a 202 or a lost engine connection leaves activity unknown and closes admission. Built-in job workers advertise their drain hook. For a custom engine without one, [verify completion before manual recovery](docs/usage.md#recover-unknown-activity). The engine must also handle SIGTERM and tolerate re-execution.
 
 ## Design
 
 ### 1. Observe demand outside the worker
 
+For a service, the [proxy](internal/proxy) places requests in a bounded in-memory [FIFO](internal/endpoint). Waiters share startup capacity. When the proxy detects cancellation before admission, it withdraws demand. An unread HTTP request body can delay disconnect detection. Each lease holds a worker slot through the response, including streaming. Idle HTTP keep-alive connections hold no capacity.
+
 [The API](internal/api) commits the submission to a [bbolt FIFO](internal/jobs) before acknowledging it. A new commit sends a nonblocking wake signal. The [scheduler](internal/pool/run.go) combines bursts for up to 5 ms and reads the queue again. A startup scan and periodic reconciliation recover missed notifications. One controller holds the database lock. This queue stays online at zero. Keep its volume on a filesystem that supports file locks and durable writes.
 
 ### 2. Choose a target and reserve capacity
 
-[The policy](internal/scaling) computes `min(maxWorkers, ceil((queued + running) / slots) + warmWorkers)`. With seven waiting tasks, three active leases and two slots per worker, the target before applying the cap is five with no reserve or six with one spare. Starting workers reserve capacity. After a minute without readiness, a worker with no local claims no longer satisfies demand. It still counts against the hard limit until its runtime UID disappears.
+[The policy](internal/scaling) computes `min(maxWorkers, ceil((queued + running) / slots) + warmWorkers)`. With seven waiting tasks, three active leases and two slots per worker, the target before applying the cap is five with no reserve or six with one spare. Starting workers reserve capacity. After the startup timeout (one minute by default), an unready worker with no active work stops counting toward available capacity. It still counts against the hard limit until its runtime UID disappears.
 
 ### 3. Start a worker
 
@@ -180,9 +227,11 @@ Every assignment must pass through `compute_ctl`. A request that only starts bac
 
 ### 5. Dispatch work and publish results
 
-The dispatcher claims a task transactionally and sends its descriptor via `POST /work`. The HTTP engine or command adapter accesses storage directly. The lease stays active until a matching attempt commits. Readers must follow `GET /v1/jobs/{id}` and its `result.output`.
+For a service, the proxy streams the request via `compute_ctl` to the engine. The supervisor tracks actual execution even after a downstream disconnect. Requests carry no job IDs. A failed response can have an unknown outcome and the caller decides whether another request is appropriate.
 
-Execution is **at least once**. A restart recovers outstanding leases within the attempt limit. Transport errors, HTTP 408, 409, 429 and 5xx responses can retry. Other 4xx responses fail the job. Each attempt gets a unique output key. The example S3 engine lets the controller retry from a new input stream because the original stream cannot be rewound. The queue accepts exactly one successful result per ID. Unpublished objects can remain after interruption and need a separate retention policy.
+For a job pool, the dispatcher claims a task transactionally and sends its descriptor via `POST /work`. The HTTP engine or command adapter accesses storage directly. The lease stays active until a matching attempt commits. Readers must follow `GET /v1/jobs/{id}` and its `result.output`.
+
+Durable jobs use **at least once** execution. A restart recovers outstanding leases within the attempt limit. Transport errors, HTTP 408, 409, 429 and 5xx responses can retry. Other 4xx responses fail the job. Each attempt gets a unique output key. The example S3 engine lets the controller retry from a new input stream because the original stream cannot be rewound. The queue accepts exactly one successful result per ID. Unpublished objects can remain after interruption and need a separate retention policy.
 
 ### 6. Observe load
 
@@ -196,7 +245,7 @@ Defaults are four workers, zero warm spares, one slot per worker, a one-second r
 
 ### 7. Drain, stop and wake again
 
-An idle candidate needs fresh activity of zero, no outstanding claim and an empty queue for the configured interval. The controller stops assigning work, then calls `POST /drain`. A 204 permits `POST /terminate`, which checks the gate again before signaling the engine. Busy or unknown activity blocks automatic shutdown. Once termination is acknowledged the controller watches runtime inventory for exit and removes the worker with an identity check. Newly arrived jobs stay queued through irreversible stops.
+An idle candidate needs fresh activity of zero, no outstanding claim and an empty queue for the configured interval. The controller stops assigning work, then calls `POST /drain`. A 204 permits `POST /terminate`, which checks the gate again before signaling the engine. Busy or unknown activity blocks automatic shutdown. Once termination is acknowledged the controller watches runtime inventory for exit and removes the worker with an identity check. New arrivals can use other capacity while slow drain hooks run. A stalled launch with confirmed zero activity is retired after the startup timeout, even if demand has disappeared. The runtime can also withdraw an unstarted Pod or a never-dispatched VM without direct forwards. It must independently verify that no work could have reached the worker.
 
 ## Validation
 

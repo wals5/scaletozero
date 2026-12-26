@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,7 +97,7 @@ func manage(op string, args []string) error {
 		if err = previous.stop(); err != nil {
 			return err
 		}
-		fmt.Println("Controller stopped. Queue and outputs preserved.")
+		fmt.Println("Controller stopped. Existing job records and outputs preserved.")
 		return os.Remove(statePath())
 	}
 	if op == "down" {
@@ -137,7 +138,16 @@ func manage(op string, args []string) error {
 		_ = current.stop()
 		return err
 	}
-	fmt.Printf("Started %s   pid %d\nRun stz status or stz down.\n", current.URL, current.PID)
+	fmt.Printf("Started %s   pid %d\n", current.URL, current.PID)
+	client := newClient(current.URL, false)
+	client.http.Timeout = time.Second
+	var status struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if _, e := client.request(context.Background(), "GET", "/pool", nil, &status); e == nil && status.Endpoint != "" {
+		fmt.Println("Endpoint", status.Endpoint)
+	}
+	fmt.Println("Run stz status or stz down.")
 	if !foreground {
 		return nil
 	}
@@ -260,7 +270,7 @@ func start(bin string, args []string, log *os.File) (instance, error) {
 	var announced string
 	select {
 	case announced = <-line:
-	case <-time.After(30 * time.Second):
+	case <-time.After(5 * time.Minute): // A local VM image may be packaged on startup.
 		return instance{}, errors.New("controller startup timed out")
 	}
 	u, err := url.Parse(announced)

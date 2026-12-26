@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -113,6 +114,9 @@ func (r *remote) open(ctx context.Context, path string, payload any) (net.Conn, 
 	if err != nil {
 		return nil, nil, err
 	}
+	if resp.StatusCode == http.StatusInsufficientStorage && path == "/launch" {
+		return nil, nil, ErrCapacity
+	}
 	if resp.StatusCode != 101 || resp.Header.Get("Upgrade") != upgrade {
 		return nil, nil, fmt.Errorf("node %s: %s", path, resp.Status)
 	}
@@ -184,7 +188,22 @@ func (m *session) Close() error {
 // Check contacts the configured daemon without acquiring a VM lease. Keep
 // this out of normal startup so a failed primary cannot block a fallback.
 func (r *remote) Check(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", r.base+"/healthz", nil)
+	return r.get(ctx, "/healthz", nil)
+}
+
+func (r *remote) Capacity(ctx context.Context) (Capacity, error) {
+	var report Capacity
+	if err := r.get(ctx, "/capacity", &report); err != nil {
+		return Capacity{}, err
+	}
+	if !report.Valid() {
+		return Capacity{}, errors.New("invalid VM node capacity report")
+	}
+	return report, nil
+}
+
+func (r *remote) get(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", r.base+path, nil)
 	if err != nil {
 		return err
 	}
@@ -195,7 +214,13 @@ func (r *remote) Check(ctx context.Context) error {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
+		if path == "/capacity" {
+			return fmt.Errorf("node capacity returned %s, check vm-node version and capacity flags", res.Status)
+		}
 		return fmt.Errorf("node health returned %s", res.Status)
+	}
+	if out != nil {
+		return json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(out)
 	}
 	return nil
 }

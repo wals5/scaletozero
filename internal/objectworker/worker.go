@@ -40,15 +40,58 @@ func NewHandler(store Store, operation string, delay time.Duration) (http.Handle
 	if delay < 0 {
 		return nil, errors.New("delay must be nonnegative")
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	mux.HandleFunc("POST /work", WorkHandler(store, delay, func(ctx context.Context, _ protocol.Task, input io.ReadCloser, size int64) (io.ReadCloser, int64, error) {
+	return TaskHandler(WorkHandler(store, delay, func(ctx context.Context, _ protocol.Task, input io.ReadCloser, size int64) (io.ReadCloser, int64, error) {
 		src := transform{ctx: ctx, reader: input, uppercase: operation == "uppercase"}
 		return io.NopCloser(src), size, nil
-	}))
-	return mux, nil
+	})), nil
+}
+
+// A canceled HTTP call can return to the supervisor before its process group
+// exits. Count handlers until input, command, output and cleanup have finished.
+func TaskHandler(work http.HandlerFunc) http.Handler {
+	var mu sync.Mutex
+	var fenced bool
+	var active int
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		blocked := fenced
+		mu.Unlock()
+		if blocked {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set(protocol.DrainHeader, "/drain")
+	})
+	mux.HandleFunc("POST /work", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if fenced {
+			mu.Unlock()
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		active++
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			active--
+			mu.Unlock()
+		}()
+		work(w, r)
+	})
+	mux.HandleFunc("POST /drain", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		fenced = true
+		count := active
+		mu.Unlock()
+		if count > 0 {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"fenced": true, "active": 0})
+	})
+	return mux
 }
 
 type inputStream struct {

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -37,13 +38,20 @@ func main() {
 		install = dir
 		return nil
 	})
-	adapter := flag.String("adapter", "http", "engine adapter (http or command)")
+	adapter := flag.String("adapter", "http", "engine adapter (http, command or service)")
 	root := flag.String("command-root", "", "local object directory for commands (default: use S3)")
 	flag.StringVar(&cfg.Listen, "listen", "127.0.0.1:0", "worker management address")
 	flag.BoolVar(&cfg.Template, "template", false, "wait for the guest agent to assign this worker")
 	flag.StringVar(&cfg.ID, "id", "", "unique worker instance ID (required)")
 	flag.IntVar(&cfg.Slots, "slots", 1, "maximum simultaneous engine calls")
 	flag.StringVar(&cfg.EngineAddr, "engine-addr", "127.0.0.1:0", "engine loopback address exported as STZ_ENGINE_ADDR")
+	flag.StringVar(&cfg.Probe, "probe", "", "service readiness probe (http, tcp or exec)")
+	flag.Func("probe-exec", "exec readiness probe JSON argv", func(value string) error {
+		if cfg.ProbeExec != nil || json.Unmarshal([]byte(value), &cfg.ProbeExec) != nil || len(cfg.ProbeExec) == 0 {
+			return errors.New("probe-exec must be one nonempty JSON array of strings")
+		}
+		return nil
+	})
 	flag.StringVar(&cfg.ReadyPath, "ready-path", "/ready", "engine readiness GET path")
 	flag.StringVar(&cfg.WorkPath, "work-path", "/work", "engine task POST path")
 	flag.StringVar(&cfg.DrainPath, "drain-path", "", "optional idempotent engine drain POST path")
@@ -79,7 +87,8 @@ func main() {
 
 func engineCommand(cfg *supervisor.Config, adapter, root string, argv []string) ([]string, error) {
 	switch adapter {
-	case "http":
+	case "http", "service":
+		cfg.Service = adapter == "service"
 		if root != "" {
 			return nil, errors.New("--command-root requires --adapter=command")
 		}
@@ -91,7 +100,7 @@ func engineCommand(cfg *supervisor.Config, adapter, root string, argv []string) 
 		cfg.DrainPath = "/drain"
 		cfg.CommandAdapter = true
 	default:
-		return nil, errors.New("adapter must be http or command")
+		return nil, errors.New("adapter must be http, command or service")
 	}
 	if len(argv) == 0 {
 		return nil, errors.New("provide a foreground command after --")

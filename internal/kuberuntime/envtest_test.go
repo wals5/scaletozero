@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wals5/scaletozero/internal/endpoint"
 	"github.com/wals5/scaletozero/internal/jobs"
 	"github.com/wals5/scaletozero/internal/pool"
 	"github.com/wals5/scaletozero/internal/runtime"
@@ -68,6 +69,10 @@ func TestKubernetesAPI(t *testing.T) {
 		if err := r.Delete(ctx, w); err != nil {
 			t.Fatal(err)
 		}
+	})
+	t.Run("HTTPServiceWorker", func(t *testing.T) { checkServiceWorker(t, core) })
+	t.Run("CanceledHTTPWake", func(t *testing.T) {
+		checkCanceledWake(t, newRuntime(t, core, serviceConfig()))
 	})
 	t.Run("PendingAndFailedWorkers", func(t *testing.T) {
 		cfg.Pool = "pending"
@@ -207,4 +212,47 @@ func checkReconciliation(t *testing.T, r *Runtime) {
 	if s := controller.Snapshot(); s.Target != 2 || s.Workers != 2 || s.Ready != 0 || s.Queued != 3 || s.Running != 0 {
 		t.Fatal(s)
 	}
+}
+
+// A canceled request can leave an unschedulable allocation behind. The
+// controller must remove that pending Pod and observe its disappearance.
+func checkCanceledWake(t *testing.T, r *Runtime) {
+	m := endpoint.New(1, 10*time.Second)
+	p := scaling.Policy{MaxWorkers: 1, Slots: 1, IdleTimeout: time.Second, StartupTimeout: time.Second}
+	c, err := pool.NewService(m, r, workerclient.New("test", time.Second), p, 100*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	req, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	result := make(chan error, 1)
+	go func() { _, err := m.Acquire(req); result <- err }()
+	pending := false
+	for ctx.Err() == nil {
+		s := c.Snapshot()
+		if !pending && s.Queued == 1 && s.Workers == 1 {
+			pending = true
+			disconnect()
+			if err := <-result; err != context.Canceled {
+				t.Fatal("disconnect", err)
+			}
+		}
+		if pending && s.Queued == 0 && s.Workers == 0 {
+			if live, err := r.List(ctx); err != nil || len(live) != 0 {
+				t.Fatal("leaked pending pod", live, err)
+			}
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("pending cancellation did not converge: %+v", c.Snapshot())
 }

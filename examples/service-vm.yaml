@@ -1,0 +1,22 @@
+name: query-vm
+runtime: {type: vm, accel: tcg}
+engine:
+  adapter: service
+  image: stz-query:dev
+  command: [python3, /app/query.py, "{port}"]
+  readiness:
+    http: {path: /health}
+endpoint:
+  listen: 127.0.0.1:8080
+  protocol: http
+scaling:
+  maxWorkers: 2
+  concurrency: 4
+  idleTimeout: 15s
+  vertical: {enabled: true}
+resources:
+  cpu: {min: 1, max: 2}
+  memory: {min: 768Mi, max: 1Gi}
+startup:
+  mode: snapshot
+  timeout: 90s

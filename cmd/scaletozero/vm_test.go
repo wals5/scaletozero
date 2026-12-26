@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,10 +109,11 @@ func (api *vmController) start(engine, env string, flags ...string) {
 	if qemu == "" {
 		qemu = "qemu-system-x86_64"
 	}
-	args := []string{"--db=" + filepath.Join(t.TempDir(), "jobs.db"), "--interval=100ms", "--idle-timeout=1500ms",
-		"--runtime=vm",
-		"--vm-qemu=" + qemu, "--vm-ports=8080",
-		"--vm-env=" + env}
+	args := []string{"--interval=100ms", "--idle-timeout=1500ms", "--runtime=vm",
+		"--vm-qemu=" + qemu, "--vm-env=" + env}
+	if !slices.Contains(flags, "--adapter=service") {
+		args = append(args, "--db="+filepath.Join(t.TempDir(), "jobs.db"), "--vm-ports=8080")
+	}
 	remote := false
 	for _, f := range flags {
 		if strings.HasPrefix(f, "--vm-hosts=") {

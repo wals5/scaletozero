@@ -16,11 +16,24 @@ import (
 // Migrate keeps the source authoritative through pre-copy. The destination
 // starts with -S, so there is no window with two guest TCP stacks sending.
 func (r *Runtime) Migrate(ctx context.Context, id, uid, target string) error {
-	m, err := r.begin(ctx, id, uid, "migrate")
+	return r.migrate(ctx, move{id: id, uid: uid, to: target})
+}
+
+func (r *Runtime) migrate(ctx context.Context, plan move) error {
+	m, err := r.begin(ctx, plan.id, plan.uid, "migrate")
 	if err != nil {
 		return err
 	}
 	defer r.end(m)
+	if plan.from != "" {
+		r.mu.Lock()
+		active := m.requests > 0 && m.host == plan.from
+		r.mu.Unlock()
+		if !active {
+			return ErrConflict
+		}
+	}
+	target := plan.to
 	host := r.config.Hosts[target]
 	if host == nil || m.host == target {
 		return ErrTarget

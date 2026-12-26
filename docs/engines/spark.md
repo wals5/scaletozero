@@ -1,6 +1,8 @@
-# Spark batch integration
+# Distributed Spark batch integration
 
 [ScaleToZero architecture](../../README.md#design) · Proposed native scheduling profile
+
+For a runnable single-machine Spark service that reads a CSV object, see [Query a CSV with DuckDB or Apache Spark](analytics.md).
 
 An hourly pipeline reads Parquet files from `s3://lake/events/hour=09/`, filters invalid rows, selects columns, and writes output under `s3://lake/clean/hour=09/`. Each partition can run again on a fresh executor. The next hour can use a completely different set of machines.
 

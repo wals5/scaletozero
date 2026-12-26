@@ -258,3 +258,31 @@ func TestCancellationBetweenCountAndClaim(t *testing.T) {
 		t.Fatal("stale queue observation after cancellation", s)
 	}
 }
+
+type pendingAllocation struct {
+	*inventory
+	canceled string
+}
+
+func (a *pendingAllocation) CancelPending(_ context.Context, i runtime.Instance) error {
+	a.canceled = i.UID
+	return nil
+}
+
+func TestWithdrawUnstartedAfterCancel(t *testing.T) {
+	f := setup(t, 1, 1)
+	a := &pendingAllocation{inventory: f.rt}
+	f.runtime = a
+	f.policy.StartupTimeout = time.Second
+	f.enqueue("cancel")
+	f.tick(0)
+	f.rt.items[0].URL = ""
+	f.tick(1)
+	if _, err := f.store.Cancel("cancel"); err != nil {
+		t.Fatal(err)
+	}
+	f.tick(2)
+	if a.canceled != f.rt.items[0].UID || f.Snapshot().Draining != 1 || f.ctl.stops != 0 {
+		t.Fatal(a.canceled, f.Snapshot())
+	}
+}

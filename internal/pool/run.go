@@ -19,7 +19,13 @@ func (c *Controller) Run(ctx context.Context) error {
 	next := time.Now()
 	timer := time.NewTimer(0) // Recover durable work even without a notification.
 	defer timer.Stop()
-	var changes <-chan struct{}
+	var changes, demand <-chan struct{}
+	if c.service != nil {
+		demand = c.service.Changes()
+		defer c.service.Close()
+	} else {
+		demand = c.store.Submitted()
+	}
 	if notifier, ok := c.runtime.(runtime.Notifier); ok {
 		changes = notifier.Changes()
 	}
@@ -29,7 +35,13 @@ func (c *Controller) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-c.store.Submitted():
+		case <-demand:
+		case result := <-c.stopped:
+			c.finishStop(result)
+			// Leave failed drains on the normal retry timer.
+			if !result.ack {
+				continue
+			}
 		case _, open := <-changes:
 			if !open {
 				changes = nil
@@ -86,6 +98,12 @@ func (c *Controller) nextCheck(start, now time.Time, pendingDelay time.Duration)
 	}
 	next := now.Add(delay)
 	for _, w := range c.workers {
+		if !w.draining && !w.unavailableSince.IsZero() {
+			deadline := w.unavailableSince.Add(c.policy.StartupTimeout)
+			if deadline.After(start) && deadline.Before(next) {
+				next = deadline
+			}
+		}
 		if w.idleSince.IsZero() || w.draining {
 			continue
 		}

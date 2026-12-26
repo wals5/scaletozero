@@ -20,6 +20,8 @@ import (
 )
 
 type config struct {
+	service                                             serviceFlags
+	vmImage                                             string
 	engineFiles                                         []string
 	forwardStorage                                      bool
 	name, adapter, commandRoot, engineVersion, revision string
@@ -43,10 +45,13 @@ func parse(args []string) (config, error) {
 	}
 	f := flag.NewFlagSet("scaletozero", flag.ContinueOnError)
 	c.vm.bind(f, filepath.Dir(bin))
+	c.service.bind(f)
+	f.StringVar(&c.vmImage, "vm-image", "", "build local VM guest from a local Linux amd64 Docker image")
+	f.DurationVar(&c.policy.StartupTimeout, "startup-timeout", time.Minute, "deadline for a worker to report ready")
 	f.StringVar(&c.name, "name", "default", "display name of the pool")
 	f.BoolVar(&c.adopt, "adopt-legacy-db", false, "bind a legacy database to its verified original engine")
 	f.BoolVar(&c.check, "check-config", false, "validate runtime and engine configuration without starting workers")
-	f.StringVar(&c.adapter, "adapter", "http", "engine contract: http or command (object stdin to stdout)")
+	f.StringVar(&c.adapter, "adapter", "http", "engine contract: http (jobs), command (stdin to stdout), or service (HTTP requests)")
 	f.Func("engine-file", "additional local engine file to validate and version (repeatable)", func(path string) error {
 		if strings.TrimSpace(path) == "" {
 			return errors.New("engine file path required")
@@ -100,6 +105,12 @@ func parse(args []string) (config, error) {
 	if err := c.validateEngine(f); err != nil {
 		return c, err
 	}
+	if c.policy.StartupTimeout <= 0 {
+		return c, errors.New("startup timeout must be positive")
+	}
+	if err := c.validateService(f); err != nil {
+		return c, err
+	}
 	if c.interval <= 0 || c.workTimeout <= 0 || c.maxAttempts < 1 || c.db == "" {
 		return c, errors.New("provide a database path and positive interval, work timeout and max attempts")
 	}
@@ -131,6 +142,9 @@ func (c config) workerArgs(listen string) []string {
 	args := []string{
 		"--listen=" + listen, fmt.Sprintf("--slots=%d", c.policy.Slots), "--work-timeout=" + c.workTimeout.String(),
 		"--ready-path=" + c.readyPath, "--work-path=" + c.workPath, "--drain-path=" + c.drainPath,
+	}
+	if c.adapter == "service" {
+		args = append(args, c.service.args()...)
 	}
 	if c.adapter == "command" {
 		args = append(args, "--adapter=command")

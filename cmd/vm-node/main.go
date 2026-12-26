@@ -24,13 +24,23 @@ func main() {
 	flag.StringVar(&local.Kernel, "kernel", "", "guest Linux kernel")
 	flag.StringVar(&local.Initrd, "initrd", "", "guest initramfs")
 	flag.StringVar(&local.Accel, "accel", "kvm", "kvm or tcg")
+	cpus := flag.Int("capacity-cpus", 0, "allocatable CPU budget, set with --capacity-memory-mib")
+	memory := flag.Int64("capacity-memory-mib", 0, "allocatable memory budget in MiB, set with --capacity-cpus")
 	flag.Parse()
 	if err := local.Validate(); err != nil {
 		log.Fatal(err)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	server, err := node.NewServer(local, *ca, *cert, *key)
+	var host node.Host = local
+	var err error
+	if *cpus != 0 || *memory != 0 {
+		host, err = node.WithCapacity(local, *cpus, *memory)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	server, err := node.NewServer(host, *ca, *cert, *key)
 	if err != nil {
 		log.Fatal(err)
 	}

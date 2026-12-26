@@ -21,7 +21,7 @@ The outputs are `bin/vm/bzImage` and `bin/vm/initramfs.cpio.gz`. [The initramfs]
 
 ## Start one local VM pool
 
-The local VM mode launches QEMU on the controller machine. KVM is the default accelerator and requires access to `/dev/kvm`. Select `--vm-accel=tcg` for software emulation. Provide the S3 variables described in the [quick start](../README.md#s3-and-kubernetes) and use a bucket containing `inputs/hello.txt`.
+The local VM mode launches QEMU on the controller machine. KVM is the default accelerator and requires access to `/dev/kvm`. Select `--vm-accel=tcg` for development. The emulator schedules virtual CPUs on a single translation thread to avoid guest timer stalls. CPU hotplug still changes the online CPU count. Use KVM to measure parallel performance. Provide the S3 variables described in the [quick start](../README.md#s3-and-kubernetes) and use a bucket containing `inputs/hello.txt`.
 
 ```bash
 export STZ_API_TOKEN="$(openssl rand -hex 32)"
@@ -31,16 +31,18 @@ bin/scaletozero --runtime=vm --vm-accel=tcg --max-workers=1 \
   -- /object-worker
 ```
 
-Only the variables listed in `--vm-env` reach the guest. Include region and session credentials if required. Use an endpoint reachable from the guest. Its loopback address refers to the guest itself. The test fixture uses `10.0.2.2` to reach a service on the gateway machine. Protect that machine's loopback services from untrusted workloads.
+The HTTP example above forwards only the variables listed in `--vm-env`. Include region and session credentials if required. The command adapter and pools using `storage.type: s3` also forward configured S3 settings automatically. Use an endpoint reachable from the guest. Its loopback address refers to the guest itself. The test fixture uses `10.0.2.2` to reach a service on the gateway machine. Protect that machine's loopback services from untrusted workloads.
 
 ## Waking workers
 
-A submission signals the scheduler after its queue transaction commits. New arrivals, free slots and completed VM operations bring the next check forward. The [event loop](../internal/pool/run.go) batches notifications over 5 ms, reads persistent demand and verifies real capacity before claiming a job. While waiting for capacity or shutdown, it retries from 25 ms up to the smaller of 500 ms and `--interval`. Idle deadlines and regular reconciliation still run without events.
+For an ordinary HTTP service, select `engine.adapter: service` and connect clients to `endpoint.listen`. The controller keeps this address open when no VMs exist. An incoming request waits for a worker, then streams through the worker gateway and `compute_ctl`. The active request keeps the worker alive until the response ends. Set the endpoint wait timeout high enough for a cold boot and template capture. Service pools use in-memory pending requests. A controller restart loses those requests.
+
+For job pools, a submission signals the scheduler after its queue transaction commits. New arrivals, free slots and completed VM operations bring the next check forward. The [event loop](../internal/pool/run.go) batches notifications over 5 ms, reads persistent demand and verifies real capacity before claiming a job. While waiting for capacity or shutdown, it retries from 25 ms up to the smaller of 500 ms and `--interval`. Idle deadlines and regular reconciliation still run without events.
 
 | Mode | Setting | What remains between jobs | Next request |
 | --- | --- | --- | --- |
-| Cold | Default | Controller and durable queue | Boot Linux, start the supervisor and engine, check readiness |
-| Snapshot | `--vm-snapshot-dir=./vm-cache` | Controller, queue and one file-backed image, zero VM processes after idle drain | Restore into a fresh VM, bind and verify |
+| Cold | Default | Controller and job queue or HTTP listener | Boot Linux, start the supervisor and engine, check readiness |
+| Snapshot | `--vm-snapshot-dir=./vm-cache` | Controller, one file-backed image and the job queue or HTTP listener | Restore into a fresh VM, bind and verify |
 | Warm pool | `--vm-warm-pool=1` | One extra ready VM when the limit allows it | Use a ready slot and replenish the reserve |
 | Standby | `--vm-standby-after=15s` | A reduced existing VM until the original idle deadline | Restore capacity on the same VM or start another after zero |
 
@@ -96,6 +98,8 @@ Each decision selects one change. The sampler checks the active count and cumula
 | CPU busy at most 30% for the reduction window with no memory pressure | Offline one CPU down to the floor. |
 | CPU busy below 70% with stable available memory and sufficient free pages for the entire reduction window | Reduce effective memory by one sixteenth, clamped to 32–128 MiB and the configured floor. A fall of more than 8 MiB from the window peak restarts this window. |
 
+When a busy VM is running below its memory ceiling and normal samples are more than 500 ms apart, the controller also holds an HTTP request open on the existing guest resource channel. [PID 1](../internal/vm/guest/alert.go) checks `MemAvailable` locally every 200 ms. Crossing the emergency watermark returns a notification that triggers an early sample. A fresh activity and QMP check still gates any change. Older guests and missed alerts leave periodic sampling in place. No VM runs this monitor at zero workers.
+
 Every adjustment starts a cooldown. CPU votes and low-load windows start again after it ends. Memory relief can bypass it. At the ceiling the controller has no more RAM to give.
 
 ### Reclaim during work
@@ -107,7 +111,7 @@ Every adjustment starts a cooldown. CPU votes and low-load windows start again a
 
 **Size the floor for burst demand.** Ballooning changes effective guest memory inside the boot envelope. Actual host memory savings depend on QEMU and the host. Linux can deflate the balloon on an OOM notification, but a sudden allocation can outrun both the kernel and the controller. A fixed JVM heap or thread pool may need separate configuration. Keep RAM fixed when the engine cannot tolerate reclaim.
 
-Use `GET /v1/vms` to inspect `pressure.state`, `observed_at`, `cpus`, `memory_mib`, `cpu_percent`, `available_mib`, `free_mib`, `direct_scans`, `oom_kills`, `changes`, `failures`, `last_action` and `changed_at`. The values describe the last sample, which can precede a change. A CPU reading of `-1` means a fresh baseline is needed. During `unavailable` the controller skips adjustments and sets `reason` to identify the missing measurement. Use matching guest and node builds with the required Linux counters and balloon support. The inventory omits `pressure` when the policy is off.
+Use `GET /v1/vms` to inspect `pressure.state`, `observed_at`, `cpus`, `memory_mib`, `cpu_percent`, `available_mib`, `free_mib`, `direct_scans`, `oom_kills`, `memory_alerts`, `changes`, `failures`, `last_action` and `changed_at`. The values describe the last sample, which can precede a change. A CPU reading of `-1` means a fresh baseline is needed. During `unavailable` the controller skips adjustments and sets `reason` to identify the missing measurement. Use matching guest and node builds with the required Linux counters and balloon support. The inventory omits `pressure` when the policy is off.
 
 ## Automatic standby
 
@@ -162,9 +166,25 @@ Create a registry file on the controller. Certificate paths are relative to the 
 
 Use the same controller command as above with `--vm-hosts=/etc/stz/nodes.json --engine-revision=guest-v1` in place of `--vm-accel=tcg`. Set the revision to identify your exact guest artifacts. The daemon selects its own accelerator, kernel and initramfs. Local boot flags are rejected with a remote registry. Use `stz doctor` with a [YAML pool](usage.md) to check each configured daemon before starting. Keep the controller and its network gateway on a stable machine independent of the two compute hosts.
 
-New workers try `initial` first. The optional `fallbacks` list names additional registered hosts in launch order. Each name must be unique and different from the initial host. The runtime divides the remaining 30-second creation budget among untried hosts. The first successful network attachment ends placement. If all launches fail, the job remains queued and the pool retries creation with the same worker ID.
+By default, new workers try `initial` first. The optional `fallbacks` list names additional registered hosts in launch order. Each name must be unique and different from the initial host. The runtime divides the remaining 30-second creation budget among untried hosts. The first successful network attachment ends placement. If all launches fail, the job remains queued and the pool retries creation with the same worker ID.
 
-Placement applies to **new VMs**. A requested migration goes only to its named target. If a running VM loses its host or active network link, its TCP connections end. The controller releases that UID and retries uncommitted work within the job's attempt limit. With the example registry, node B can boot a replacement if A is unavailable. No data stored only inside the lost VM is recovered.
+A manual migration goes only to its named target. If a running VM loses its host or active network link, its TCP connections end. The controller releases that UID and retries uncommitted jobs within their attempt limits. It does not replay a forwarded service request. With the example registry, node B can boot a replacement if A is unavailable. No data stored only inside the lost VM is recovered.
+
+### Capacity and automatic migration
+
+The registry accepts an optional `placement` field alongside `initial` and `fallbacks`. Omit it for the original launch order. To enable capacity reports, start each eligible `vm-node` with both budget flags, for example `--capacity-cpus=8 --capacity-memory-mib=16384`. Set the limits to the amount available to guests after allowing for the OS, QEMU overhead, other workloads and any container limits. Use one daemon per budget. All controllers using that daemon share its [reservations](../internal/vm/node/capacity.go).
+
+| Registry setting | Behavior |
+| --- | --- |
+| `"placement": "ordered"` | Try the initial host, then the fallbacks in order. Compatible with older nodes. |
+| `"placement": "capacity"` | Query the initial host and fallbacks in parallel. Try hosts with room for the most additional VMs first, keeping registry order on ties. |
+| `"placement": "balance"` | Use capacity placement and allow automatic live migration between these hosts. Requires at least one fallback. |
+
+Run `stz doctor` to check that eligible hosts report budgets large enough for the configured VM. In normal operation an unreachable or incompatible host cannot receive a new VM through capacity placement. The diagnostic `GET /capacity` on the node's existing mTLS listener reports configured vCPUs and MiB, reservations and Linux `MemAvailable`. A host can accept another VM only if both remaining budgets and observed available memory fit the configured ceiling. The daemon checks the reservation atomically at launch, even when two controllers have read the same older report. A full host declines the launch. The controller can try another eligible host.
+
+A reservation covers **the entire VM ceiling** during boot, standby and active resizing. Ballooning leaves the reservation intact so a VM can grow back to its ceiling without competing for capacity. During migration both hosts reserve the full amount. A failed launch releases its charge immediately. A successful launch retains its charge until the daemon confirms shutdown, including after controller disconnect. These are admission budgets for VM launches, with no CPU pinning or guarantees against allocations by unrelated host processes.
+
+The [automatic policy](../internal/vmruntime/balance.go) considers workers with in-flight requests every five seconds. At zero workers it makes no capacity calls. If the source has no space for another full VM, a target needs at least two free VM slots. When available host RAM falls below the larger of 256 MiB and one sixth of the VM ceiling, a single target slot suffices. The target must also have enough available RAM for the VM plus two such watermarks. Two consecutive checks must agree on the worker, source and destination. One automatic move runs at a time per pool, with a one-minute pause after each attempt. Idle workers follow their normal scale-to-zero deadline.
 
 ## Inspect, resize and move
 
@@ -207,7 +227,7 @@ Each worker owns an isolated [userspace gateway](../internal/vm/network). An ind
 
 | Path | Where the state lives |
 | --- | --- |
-| Controller → worker | A loopback TCP forward reaches guest port 9090 for `compute_ctl` or 9091 for resource control. `--vm-ports=8000,8001` adds optional loopback forwards listed in `GET /v1/vms`. |
+| Controller → worker | A loopback TCP forward reaches guest port 9090 for `compute_ctl` or 9091 for resource control. For job pools `--vm-ports=8000,8001` adds optional loopback forwards listed in `GET /v1/vms`. Direct forwards bypass activity accounting and disappear with the VM. HTTP service pools require the stable endpoint and reject extra VM forwards. |
 | Engine → object store | The guest at `10.0.2.15/24` sends frames through its virtio NIC. The gateway at `10.0.2.2` retains outbound TCP mappings. DNS uses `10.0.2.3`. |
 | Controller → nodes | Separate mutually authenticated TLS streams carry Ethernet frames, QMP control, migration bytes and machine lifetime. Each node keeps QMP and migration listeners on private Unix sockets. |
 
@@ -232,3 +252,17 @@ export STZ_TEST_CERT=/etc/stz/controller.crt
 export STZ_TEST_KEY=/etc/stz/controller.key
 go test -race -tags=vmtest -run '^TestLiveMigration$' -count=1 -v ./internal/vmruntime
 ```
+
+## Verify service wake and placement
+
+After `make vm vm-test-initrd`, these tests run against private node daemons and QEMU. Run one package at a time on software emulation.
+
+```bash
+go test -p 1 -race -tags=vmtest -count=1 -v \
+  -run 'TestAutomaticCapacityMigration|TestGuestMemoryAlert|TestServiceSnapshotMigration' \
+  ./internal/vmruntime ./cmd/scaletozero
+```
+
+- [Capacity](../internal/vmruntime/balance_live_test.go) fills a node during a live object transfer, checks that a further launch fails and observes migration with one TCP connection and one object upload. Both nodes return their reservations.
+- [Guest alerts](../internal/vmruntime/alert_live_test.go) verifies that growing memory usage after a reduction triggers an early sample and restores the full budget.
+- [HTTP service](../cmd/scaletozero/service_vm_test.go) keeps a response stream open while CPU capacity changes and the VM migrates. It then verifies a fresh VM restores the snapshot at the same HTTP endpoint after scale-to-zero.

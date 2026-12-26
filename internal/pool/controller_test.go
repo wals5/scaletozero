@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ func (r *inventory) Delete(_ context.Context, i runtime.Instance) error {
 }
 
 type fakeWorkers struct {
+	mu                  sync.Mutex
 	status              protocol.Status
 	statusErr, drainErr error
 	drains, stops       int
@@ -57,8 +59,18 @@ func (w *fakeWorkers) Work(ctx context.Context, _ runtime.Instance, t protocol.T
 		return protocol.Result{Output: t.Output, Bytes: 12}, err
 	}
 }
-func (w *fakeWorkers) Drain(context.Context, runtime.Instance) error     { w.drains++; return w.drainErr }
-func (w *fakeWorkers) Terminate(context.Context, runtime.Instance) error { w.stops++; return nil }
+func (w *fakeWorkers) Drain(context.Context, runtime.Instance) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.drains++
+	return w.drainErr
+}
+func (w *fakeWorkers) Terminate(context.Context, runtime.Instance) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stops++
+	return nil
+}
 
 type fixture struct {
 	*Controller
@@ -92,6 +104,14 @@ func (f *fixture) at(now time.Time) {
 	f.t.Helper()
 	if _, err := f.step(f.ctx, func() time.Time { return now }); err != nil {
 		f.t.Fatal(err)
+	}
+	for f.retiring > 0 {
+		select {
+		case r := <-f.stopped:
+			f.finishStop(r)
+		case <-time.After(time.Second):
+			f.t.Fatal("drain did not complete")
+		}
 	}
 }
 func (f *fixture) enqueue(id string) {

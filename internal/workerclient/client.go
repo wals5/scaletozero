@@ -141,3 +141,8 @@ func (c *Client) reserve(ctx context.Context, w runtime.Instance, op string) (fu
 		return nil
 	}, nil
 }
+
+// ConfirmIdle is an explicit operator action, never an automatic recovery.
+func (c *Client) ConfirmIdle(ctx context.Context, w runtime.Instance) error {
+	return c.call(ctx, w, "POST", "/confirm-idle", nil, http.StatusNoContent, nil)
+}

@@ -354,3 +354,89 @@ func TestActiveAdjustment(t *testing.T) {
 	assertStatus(0, 3, false)
 	check(t, w, "/drain", 204)
 }
+
+func TestDrainDiscovery(t *testing.T) {
+	for _, cfg := range []string{"", "/custom"} {
+		var calls atomic.Int32
+		w := setup(t, func(rw http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ready":
+				rw.Header().Set(protocol.DrainHeader, "/drain")
+			case "/work":
+				rw.WriteHeader(http.StatusAccepted)
+			default:
+				if r.URL.Path != cfg && !(cfg == "" && r.URL.Path == "/drain") {
+					t.Error("wrong drain endpoint", r.URL.Path)
+				}
+				calls.Add(1)
+				io.WriteString(rw, `{"fenced":true,"active":0}`)
+			}
+		})
+		w.cfg.DrainPath = cfg
+		check(t, w, "/work", 502)
+		check(t, w, "/confirm-idle", 409)
+		check(t, w, "/drain", 204)
+		check(t, w, "/terminate", 202)
+		if calls.Load() != 2 {
+			t.Fatalf("expected two confirmed drains, got %d", calls.Load())
+		}
+	}
+}
+
+func TestNeverReadyDrain(t *testing.T) {
+	for _, cfg := range []string{"", "/custom"} {
+		w := setup(t, func(rw http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" {
+				t.Error("hook unavailable during failed startup")
+			}
+			rw.Header().Set(protocol.DrainHeader, "/drain")
+			rw.WriteHeader(503)
+		})
+		w.cfg.DrainPath = cfg
+		check(t, w, "/readyz", 503)
+		check(t, w, "/drain", 204)
+		check(t, w, "/terminate", 202)
+	}
+}
+
+func TestJobIdleConfirmation(t *testing.T) {
+	release, finish := context.WithCancel(t.Context())
+	defer finish()
+	entered := make(chan struct{})
+	var calls atomic.Int32
+	w := setup(t, func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/work" {
+			return
+		}
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release.Done()
+			success(rw)
+			return
+		}
+		rw.WriteHeader(202)
+	})
+	w.cfg.Slots = 2
+	check(t, w, "/confirm-idle", 409)
+	done := make(chan int, 1)
+	go func() { done <- call(w, t.Context(), "/work", taskBody()).Code }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("no active job")
+	}
+	check(t, w, "/work", 502)
+	check(t, w, "/confirm-idle", 409)
+	finish()
+	if <-done != 200 {
+		t.Fatal("interrupted active job")
+	}
+	check(t, w, "/drain", 409)
+	check(t, w, "/confirm-idle", 204)
+	check(t, w, "/confirm-idle", 204)
+	check(t, w, "/work", 503)
+	check(t, w, "/terminate", 409)
+	check(t, w, "/drain", 204)
+	check(t, w, "/terminate", 202)
+	check(t, w, "/confirm-idle", 409)
+}

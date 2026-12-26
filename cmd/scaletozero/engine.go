@@ -20,8 +20,8 @@ func (c *config) validateEngine(f *flag.FlagSet) error {
 	if !protocol.ValidID(c.name) {
 		return errors.New("invalid pool name")
 	}
-	if c.adapter != "command" && c.adapter != "http" {
-		return errors.New("adapter must be http or command")
+	if c.adapter != "command" && c.adapter != "http" && c.adapter != "service" {
+		return errors.New("adapter must be http, command or service")
 	}
 	for _, arg := range c.engine {
 		if strings.ContainsRune(arg, 0) {
@@ -51,7 +51,7 @@ func (c *config) validateEngine(f *flag.FlagSet) error {
 			if c.adapter == "command" {
 				err = fmt.Errorf("--%s is only supported by --adapter=http", fl.Name)
 			}
-		case "vm-accel", "vm-kernel", "vm-initrd":
+		case "vm-accel", "vm-kernel", "vm-initrd", "vm-image":
 			if c.vm.hosts != "" {
 				err = fmt.Errorf("--%s is local to a VM node and cannot be used with --vm-hosts", fl.Name)
 			}
@@ -108,6 +108,9 @@ func (c *config) prepare() error {
 	}
 	sum := sha256.New()
 	manifest := []any{c.runtime, c.adapter, c.engine, c.engineVersion, c.readyPath, c.workPath, c.drainPath, c.engineFiles, c.commandRoot, c.kube.Image, c.kube.WrapperImage, c.kube.EngineSecret}
+	if c.adapter == "service" {
+		manifest = append(manifest, c.service.args())
+	}
 	if c.runtime != "kubernetes" && c.commandRoot == "" {
 		manifest = append(manifest, os.Getenv("STZ_S3_ENDPOINT"), os.Getenv("STZ_S3_BUCKET"))
 	}

@@ -55,6 +55,15 @@ func newHandler(base string, interval time.Duration) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /work", e.work)
+	// A streamed application response must outlive idle timeouts and VM
+	// migration. Its first and final lines identify a single invocation.
+	mux.HandleFunc("GET /query", func(w http.ResponseWriter, r *http.Request) {
+		id := protocol.NewID()
+		io.WriteString(w, id+"\n")
+		if http.NewResponseController(w).Flush() == nil && e.run(r.Context(), id) == nil {
+			io.WriteString(w, id+"\n")
+		}
+	})
 	return mux, nil
 }
 

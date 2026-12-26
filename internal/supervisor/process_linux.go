@@ -16,11 +16,14 @@ import (
 	"time"
 
 	"github.com/wals5/scaletozero/internal/protocol"
+	"golang.org/x/sys/unix"
 )
 
 type Config struct {
 	Template                                   bool
-	CommandAdapter                             bool
+	CommandAdapter, Service                    bool
+	Probe                                      string
+	ProbeExec                                  []string
 	ID, Token, Listen, EngineAddr              string
 	ReadyPath, WorkPath, DrainPath             string
 	Slots                                      int
@@ -38,7 +41,31 @@ func (cfg Config) validate() error {
 	if err != nil || !addr.Addr().IsLoopback() {
 		return errors.New("engine-addr must be a loopback IP:port")
 	}
+	if cfg.Service {
+		if cfg.CommandAdapter || cfg.DrainPath != "" || cfg.WorkPath != "/work" {
+			return errors.New("service mode cannot use task or drain hooks")
+		}
+		if cfg.Probe == "" {
+			cfg.Probe = "http"
+		}
+		if err := protocol.ValidateProbe(cfg.Probe, cfg.ProbeExec); err != nil {
+			return err
+		}
+	} else if cfg.Probe != "" || cfg.ProbeExec != nil {
+		return errors.New("readiness probes require --adapter=service")
+	}
 	return protocol.ValidatePaths(cfg.ReadyPath, cfg.WorkPath, cfg.DrainPath)
+}
+
+func (cfg Config) engineEnv() []string {
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "STZ_API_TOKEN=") && !strings.HasPrefix(e, protocol.TokenEnv+"=") && !strings.HasPrefix(e, "STZ_ENGINE_ADDR=") {
+			env = append(env, e)
+		}
+	}
+	env = append(env, "STZ_ENGINE_ADDR="+cfg.EngineAddr)
+	return env
 }
 
 // Run owns one engine process group and waits until the direct child is reaped.
@@ -61,6 +88,16 @@ func Run(cfg Config, argv []string, stdout io.Writer, signals <-chan os.Signal) 
 		return err
 	}
 	cfg.EngineAddr = engine.Addr().String()
+	if cfg.Service {
+		// Long-lived services can spawn child processes (e.g. a JVM).
+		// Adopt them even when compute_ctl is not PID 1.
+		if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+			engine.Close()
+			return err
+		}
+		argv = expand(argv, cfg.EngineAddr)
+		cfg.ProbeExec = expand(cfg.ProbeExec, cfg.EngineAddr)
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
@@ -69,12 +106,7 @@ func Run(cfg Config, argv []string, stdout io.Writer, signals <-chan os.Signal) 
 		// Even on an abrupt supervisor exit it must cancel those groups.
 		cmd.SysProcAttr.Pdeathsig = syscall.SIGTERM
 	}
-	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "STZ_API_TOKEN=") && !strings.HasPrefix(e, protocol.TokenEnv+"=") && !strings.HasPrefix(e, "STZ_ENGINE_ADDR=") {
-			cmd.Env = append(cmd.Env, e)
-		}
-	}
-	cmd.Env = append(cmd.Env, "STZ_ENGINE_ADDR="+cfg.EngineAddr)
+	cmd.Env = cfg.engineEnv()
 	if err := engine.Close(); err != nil {
 		return err
 	}
@@ -93,8 +125,7 @@ func Run(cfg Config, argv []string, stdout io.Writer, signals <-chan os.Signal) 
 		// Also clear descendants left behind by an independently exiting engine.
 		_ = syscall.Kill(pgid, syscall.SIGKILL)
 		<-done
-		if os.Getpid() == 1 {
-			// PID 1 adopts orphaned descendants in this container.
+		if os.Getpid() == 1 || cfg.Service {
 			for {
 				if _, err := syscall.Wait4(pgid, nil, 0, nil); err != nil && err != syscall.EINTR {
 					break
@@ -164,11 +195,37 @@ func Run(cfg Config, argv []string, stdout io.Writer, signals <-chan os.Signal) 
 	}
 	select {
 	case <-done:
+		if cfg.Service {
+			// The leader (for example a Python launcher) may exit before
+			// its children finish graceful shutdown. Share the same deadline.
+			if err := waitGroup(ctx, pgid); err != nil {
+				return fmt.Errorf("engine child shutdown: %w", err)
+			}
+		}
 		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == sig {
 			return nil
 		}
 		return exitErr
 	case <-ctx.Done():
 		return fmt.Errorf("engine shutdown: %w", ctx.Err())
+	}
+}
+
+func waitGroup(ctx context.Context, pgid int) error {
+	for {
+		pid, err := syscall.Wait4(pgid, nil, syscall.WNOHANG, nil)
+		switch {
+		case err == syscall.ECHILD:
+			return nil
+		case err == syscall.EINTR || pid > 0:
+			continue
+		case err != nil:
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }

@@ -4,14 +4,12 @@ package commandadapter
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
-	"sync"
 	"time"
 
 	"github.com/wals5/scaletozero/internal/objectworker"
@@ -67,51 +65,11 @@ func openStore(root string) (objectworker.Store, error) {
 	})
 }
 
-// A canceled HTTP call can return to the supervisor before its process group
-// exits. Count handlers until input, command, output and cleanup have finished.
 func handler(store objectworker.Store, cmd command, timeout time.Duration) http.Handler {
-	var mu sync.Mutex
-	var fenced bool
-	var active int
 	work := objectworker.WorkHandler(store, 0, cmd.process)
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
-		mu.Lock()
-		blocked := fenced
-		mu.Unlock()
-		if blocked {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
-	})
-	mux.HandleFunc("POST /work", func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		if fenced {
-			mu.Unlock()
-			w.WriteHeader(http.StatusConflict)
-			return
-		}
-		active++
-		mu.Unlock()
-		defer func() {
-			mu.Lock()
-			active--
-			mu.Unlock()
-		}()
+	return objectworker.TaskHandler(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		work(w, r.WithContext(ctx))
 	})
-	mux.HandleFunc("POST /drain", func(w http.ResponseWriter, _ *http.Request) {
-		mu.Lock()
-		fenced = true
-		count := active
-		mu.Unlock()
-		if count > 0 {
-			w.WriteHeader(http.StatusConflict)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"fenced": true, "active": 0})
-	})
-	return mux
 }

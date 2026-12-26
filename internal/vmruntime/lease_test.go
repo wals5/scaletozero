@@ -70,6 +70,10 @@ func TestVMLeaseIsolation(t *testing.T) {
 		t.Fatal("two guest readiness:", err)
 	}
 
+	if err := r.CancelPending(ctx, second); err == nil {
+		t.Fatal("withdrawal must reject direct forwards")
+	}
+
 	conn, err := net.DialTimeout("tcp", g2.Address(network.Control), 3*time.Second)
 	if err != nil {
 		t.Fatal(err)

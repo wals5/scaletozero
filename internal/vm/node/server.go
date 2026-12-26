@@ -77,6 +77,21 @@ func (d *daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		return
 	}
+	if r.Method == "GET" && r.URL.Path == "/capacity" {
+		reporter, ok := d.host.(Reporter)
+		if !ok {
+			http.Error(w, "node has no capacity budget", http.StatusNotImplemented)
+			return
+		}
+		report, err := reporter.Capacity(r.Context())
+		if err != nil {
+			http.Error(w, "cannot read node capacity", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(report)
+		return
+	}
 	if r.Method != "POST" || r.Header.Get("Upgrade") != upgrade || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
 		http.Error(w, "invalid request", 400)
 		return
@@ -106,6 +121,10 @@ func (d *daemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m, err := d.host.Launch(r.Context(), s)
+		if errors.Is(err, ErrCapacity) {
+			http.Error(w, err.Error(), http.StatusInsufficientStorage)
+			return
+		}
 		if err != nil {
 			log.Printf("launch failed: %v", err)
 			http.Error(w, "cannot launch machine", 500)

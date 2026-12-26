@@ -32,9 +32,9 @@ func (w *worker) busy() bool {
 
 func (w *worker) warm() bool { return w.accepting() && w.fullSize() && !w.busy() }
 
-// Give a starting or unreachable worker a minute to recover. After that it
+// Give a starting or unreachable worker a bounded time to recover. After that it
 // still consumes a hard slot, but cannot satisfy demand on its own.
-func (w *worker) unavailable(now time.Time) bool {
+func (w *worker) unavailable(now time.Time, timeout time.Duration) bool {
 	if w.ready() || w.instance.Maintenance || w.busy() || w.status.AdmissionBlocked {
 		w.unavailableSince = time.Time{}
 		return false
@@ -42,7 +42,7 @@ func (w *worker) unavailable(now time.Time) bool {
 	if w.unavailableSince.IsZero() {
 		w.unavailableSince = now
 	}
-	return now.Sub(w.unavailableSince) >= time.Minute
+	return now.Sub(w.unavailableSince) >= timeout
 }
 
 func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot, clock func() time.Time) bool {
@@ -60,13 +60,14 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot, cloc
 		switch {
 		case w.draining:
 			view.Draining++
-		case w.unavailable(now):
-			// At the hard limit an engine stuck in startup can block the
-			// entire queue. Only a responsive, known idle supervisor may be
-			// retired, and only through the normal two-phase drain.
-			if view.Workers >= c.policy.MaxWorkers && (view.Queued > 0 || c.policy.WarmWorkers > 0) &&
-				w.status.Active != nil && (w.status.Phase == protocol.Starting || w.status.Phase == protocol.Failed) {
-				c.launch.fail(clock(), fmt.Sprintf("worker %s remained unready for one minute", w.instance.ID))
+		case w.unavailable(now, c.policy.StartupTimeout):
+			// Retire stalled launches even after the last request disappears.
+			// Unknown activity or a missing supervisor is never proof of idleness.
+			stalled := w.status.Active != nil && (w.status.Phase == protocol.Starting || w.status.Phase == protocol.Failed)
+			if stalled || c.withdrawPending(ctx, w) {
+				if view.Queued > 0 || c.policy.WarmWorkers > 0 {
+					c.launch.fail(clock(), fmt.Sprintf("worker %s remained unready for %s", w.instance.ID, c.policy.StartupTimeout))
+				}
 				w.draining = true
 				view.Draining++
 			} else {
@@ -160,20 +161,57 @@ func (c *Controller) restore(queued, missingWarm int) {
 	}
 }
 
-func (c *Controller) stop(ctx context.Context, w *worker) {
-	if w.terminationAck || w.active != 0 || w.instance.Deleting || w.instance.Exited || w.status.Phase == "" || w.status.Phase == protocol.Terminating {
-		return
+func (c *Controller) withdrawPending(ctx context.Context, w *worker) bool {
+	canceler, ok := c.runtime.(runtime.PendingCanceler)
+	if !ok || !w.launchedHere || !w.firstReady.IsZero() || w.status.Phase != "" || w.busy() {
+		return false
 	}
-	// A hook can recover unknown activity. Termination requires an explicit
-	// positive drain acknowledgment and another atomic check by compute_ctl.
-	if err := c.client.Drain(ctx, w.instance); err != nil {
-		return
-	}
-	if err := c.client.Terminate(ctx, w.instance); err != nil {
-		slog.Warn("termination not confirmed", "worker", w.instance.ID, "error", err)
-		return
+	if err := canceler.CancelPending(ctx, w.instance); err != nil {
+		slog.Warn("pending allocation not withdrawn", "worker", w.instance.ID, "error", err)
+		return false
 	}
 	w.terminationAck = true
+	return true
+}
+
+type stopResult struct {
+	uid string
+	ack bool
+}
+
+// Fence in the event loop, run slow drain hooks outside it. One pending
+// stop per UID, with bounded concurrency across the pool.
+func (c *Controller) stop(ctx context.Context, w *worker) {
+	if w.stopping || c.retiring >= 16 || w.terminationAck || w.active != 0 || w.instance.Deleting || w.instance.Exited || w.status.Phase == "" || w.status.Phase == protocol.Terminating {
+		return
+	}
+	i := w.instance
+	w.stopping = true
+	c.retiring++
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		var ack bool
+		if err := c.client.Drain(ctx, i); err == nil {
+			if err := c.client.Terminate(ctx, i); err != nil {
+				slog.Warn("termination not confirmed", "worker", i.ID, "error", err)
+			} else {
+				ack = true
+			}
+		}
+		select {
+		case c.stopped <- stopResult{i.UID, ack}:
+		case <-ctx.Done():
+		}
+	}()
+}
+
+func (c *Controller) finishStop(result stopResult) {
+	c.retiring--
+	if w := c.workers[result.uid]; w != nil {
+		w.stopping = false
+		w.terminationAck = result.ack
+	}
 }
 
 // observe reconciles against the runtime's complete inventory. Missing UIDs
@@ -240,5 +278,15 @@ func (c *Controller) observe(ctx context.Context, instances []runtime.Instance, 
 		}
 	}
 	probes.Wait()
+	if c.service != nil {
+		// A disconnected caller releases its lease before a synchronous
+		// query finishes. Use the same occupancy for dispatch and sizing.
+		for uid, w := range current {
+			w.active = c.service.Active(uid)
+			if w.status.Active != nil {
+				w.active = max(w.active, *w.status.Active)
+			}
+		}
+	}
 	c.workers = current
 }

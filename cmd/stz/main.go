@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,6 +24,8 @@ const usage = `stz — run stateless compute on demand
 
   stz status                              Inspect current capacity and blockers
   stz submit inputs/file [--id ID] [--wait]
+  stz wait --zero [--timeout 5m]          Wait for all workers to exit
+  stz confirm-idle WORKER --verified      Confirm unknown activity after checking the engine
   stz jobs [--after ID] [--limit N]       List jobs in ID order
   stz job ID                              Inspect one job
   stz wait ID [--timeout 5m]              Wait for success or a terminal error
@@ -56,15 +59,21 @@ func run(args []string) error {
 		return buildImage(args[1:])
 	case "up", "doctor", "down", "demo":
 		return manage(verb, args)
-	case "job", "jobs", "logs", "events", "submit", "retry", "cancel", "wait", "status":
+	case "confirm-idle", "job", "jobs", "logs", "events", "submit", "retry", "cancel", "wait", "status":
 	default:
 		return fmt.Errorf("unknown command %q. See stz help", verb)
 	}
-	var jsonMode, wait bool
+	var jsonMode, wait, zero, verified bool
 	var id, after string
 	var limit int
 	var timeout time.Duration
 	f := pflag.NewFlagSet("stz "+verb, pflag.ContinueOnError)
+	if verb == "wait" {
+		f.BoolVar(&zero, "zero", false, "wait for zero workers")
+	}
+	if verb == "confirm-idle" {
+		f.BoolVar(&verified, "verified", false, "I verified that the worker has finished all execution")
+	}
 	f.BoolVar(&jsonMode, "json", false, "print JSON")
 	if verb == "submit" || verb == "retry" {
 		f.BoolVar(&wait, "wait", false, "wait until the job completes")
@@ -84,6 +93,14 @@ func run(args []string) error {
 	}
 	localLog := verb == "logs" && f.NArg() == 0
 	switch {
+	case zero:
+		if f.NArg() != 0 {
+			return errors.New("wait --zero takes no job ID")
+		}
+	case verb == "confirm-idle":
+		if f.NArg() != 1 || !protocol.ValidID(f.Arg(0)) || !verified {
+			return errors.New("verify that the engine has no work left, then run stz confirm-idle WORKER --verified")
+		}
 	case localLog:
 		if jsonMode || f.Changed("limit") {
 			return errors.New("use stz logs ID for job history with --json or --limit")
@@ -120,6 +137,15 @@ func run(args []string) error {
 	}
 	client := newClient(strings.TrimRight(address, "/"), jsonMode)
 	switch verb {
+	case "confirm-idle":
+		if _, err := client.request(context.Background(), "POST", "/workers/"+f.Arg(0)+"/confirm-idle", nil, nil); err != nil {
+			return err
+		}
+		if jsonMode {
+			return emit(map[string]string{"confirmed": f.Arg(0)})
+		}
+		fmt.Println("Idle confirmed for", f.Arg(0))
+		return nil
 	case "status":
 		return client.status()
 	case "events", "logs":
@@ -132,6 +158,9 @@ func run(args []string) error {
 		}
 		return client.submit(verb, f.Arg(0), id, wait, timeout)
 	case "wait":
+		if zero {
+			return client.waitZero(timeout)
+		}
 		return client.wait(f.Arg(0), timeout)
 	default:
 		return client.job(verb, f.Arg(0))

@@ -1,0 +1,13 @@
+name: spark
+listen: 127.0.0.1:0
+runtime: {type: local}
+engine:
+  adapter: service
+  command: [python3, server.py, spark, --port, "{port}"]
+  readiness:
+    http: {path: /health}
+endpoint:
+  protocol: http
+  listen: 127.0.0.1:8080
+scaling: {maxWorkers: 1, idleTimeout: 5s}
+startup: {timeout: 60s}

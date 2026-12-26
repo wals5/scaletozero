@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 		case commandChild:
 			main()
 			return
+		case "service":
+			serveNative()
+			return
 		case "filter":
 			filter(os.Args[2])
 			return

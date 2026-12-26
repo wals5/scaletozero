@@ -37,6 +37,18 @@ func (c *Controller) dispatch(ctx context.Context, w *worker, counts *jobs.Count
 				break
 			}
 		}
+		if c.service != nil {
+			if !c.service.Assign(instance.UID, instance.ID, instance.URL, finish) {
+				finish()
+				counts.Queued = 0
+				return nil
+			}
+			counts.Queued--
+			counts.Running++
+			w.active++
+			free--
+			continue
+		}
 		t, ok, err := c.store.Claim(instance.ID)
 		if err != nil || !ok {
 			finish()

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/wals5/scaletozero/internal/endpoint"
 	"github.com/wals5/scaletozero/internal/jobs"
 	"github.com/wals5/scaletozero/internal/protocol"
 	"github.com/wals5/scaletozero/internal/runtime"
@@ -25,6 +26,9 @@ type Workers interface {
 }
 
 type Snapshot struct {
+	ZeroBlockedReason string    `json:"zero_blocked_reason,omitempty"`
+	IdleDeadline      time.Time `json:"idle_deadline,omitzero"`
+	UnknownWorkers    []string  `json:"unknown_workers,omitempty"`
 	jobs.Counts
 	Workers           int       `json:"workers"`
 	Target            int       `json:"target"`
@@ -58,6 +62,7 @@ type worker struct {
 	active           int // assigned here, including work whose result is being committed
 	draining         bool
 	terminationAck   bool
+	stopping         bool
 	reclaimRequested bool
 	unreachable      bool
 	ctx              context.Context
@@ -66,6 +71,9 @@ type worker struct {
 
 type Controller struct {
 	store    *jobs.Store
+	service  *endpoint.Manager
+	stopped  chan stopResult
+	retiring int
 	runtime  runtime.Runtime
 	standby  runtime.Standby
 	client   Workers
@@ -80,6 +88,16 @@ type Controller struct {
 }
 
 func New(store *jobs.Store, r runtime.Runtime, client Workers, p scaling.Policy, interval time.Duration) (*Controller, error) {
+	if store == nil {
+		return nil, errors.New("job store required")
+	}
+	return newController(store, nil, r, client, p, interval)
+}
+
+func newController(store *jobs.Store, service *endpoint.Manager, r runtime.Runtime, client Workers, p scaling.Policy, interval time.Duration) (*Controller, error) {
+	if p.StartupTimeout == 0 {
+		p.StartupTimeout = time.Minute
+	}
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
@@ -91,14 +109,40 @@ func New(store *jobs.Store, r runtime.Runtime, client Workers, p scaling.Policy,
 		return nil, errors.New("this runtime does not support standby")
 	}
 	return &Controller{
-		store: store, runtime: r, standby: standby, client: client, policy: p, interval: interval,
+		store: store, service: service, stopped: make(chan stopResult), runtime: r, standby: standby, client: client, policy: p, interval: interval,
 		workers: make(map[string]*worker), done: make(chan completion),
 	}, nil
 }
 
+// NewService uses ephemeral demand instead of a persistent job store.
+func NewService(m *endpoint.Manager, r runtime.Runtime, client Workers, p scaling.Policy, interval time.Duration) (*Controller, error) {
+	if m == nil {
+		return nil, errors.New("service endpoint required")
+	}
+	return newController(nil, m, r, client, p, interval)
+}
+
+func (c *Controller) demand() (jobs.Counts, error) {
+	if c.service == nil {
+		return c.store.Counts()
+	}
+	q, r := c.service.Counts()
+	return jobs.Counts{Queued: q, Running: r}, nil
+}
+
 func (c *Controller) Snapshot() Snapshot {
 	if s := c.latest.Load(); s != nil {
-		return *s
+		view := *s
+		// A request can arrive between inventory reads, including while a
+		// client is waiting for zero. Never hide fresh demand behind stale zero.
+		if c.service != nil && view.Workers == 0 {
+			view.Counts, _ = c.demand()
+			view.Target = c.policy.Target(view.Queued, view.Running)
+			if view.Queued > 0 && view.ZeroBlockedReason == "" {
+				view.ZeroBlockedReason = "pending"
+			}
+		}
+		return view
 	}
 	return Snapshot{}
 }
@@ -116,8 +160,10 @@ func (c *Controller) step(ctx context.Context, clock func() time.Time) (bool, er
 		view := c.Snapshot()
 		view.InventoryError = summary(err)
 		view.BlockedReason = "inventory_unavailable"
+		view.IdleDeadline = time.Time{}
+		view.ZeroBlockedReason = "inventory_unavailable"
 		view.AvailableSlots = 0
-		view.Counts, err = c.store.Counts()
+		view.Counts, err = c.demand()
 		if err != nil {
 			return false, err
 		}
@@ -126,7 +172,7 @@ func (c *Controller) step(ctx context.Context, clock func() time.Time) (bool, er
 		return view.Queued > 0 || c.policy.WarmWorkers > 0 || len(c.workers) > 0, nil
 	}
 	c.observe(ctx, instances, now)
-	counts, err := c.store.Counts()
+	counts, err := c.demand()
 	if err != nil {
 		return false, err
 	}
@@ -143,6 +189,13 @@ func (c *Controller) step(ctx context.Context, clock func() time.Time) (bool, er
 			if err := c.dispatch(ctx, w, &view.Counts); err != nil {
 				return false, err
 			}
+		}
+	}
+	if c.service != nil {
+		view.Queued, _ = c.service.Counts()
+		view.Running = 0
+		for _, w := range c.workers {
+			view.Running += w.active
 		}
 	}
 	view.Target = c.policy.Target(view.Queued, view.Running)

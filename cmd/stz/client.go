@@ -54,6 +54,9 @@ func (c *client) request(ctx context.Context, method, path string, body any, out
 		reason, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 		return res.StatusCode, fmt.Errorf("%s %s: %s (%s)", method, path, strings.TrimSpace(string(reason)), res.Status)
 	}
+	if out == nil {
+		return res.StatusCode, nil
+	}
 	return res.StatusCode, json.NewDecoder(res.Body).Decode(out)
 }
 
@@ -83,7 +86,20 @@ func (c *client) status() error {
 	}
 	fmt.Printf("%s   %s / %s   revision %s\n", p.Name, p.Runtime, p.Adapter, p.Revision)
 	fmt.Printf("Workers  %d/%d   target %d   ready %d   starting %d   draining %d   warm target %d\n", p.Workers, p.MaxWorkers, p.Target, p.Ready, p.Starting, p.Draining, p.WarmPool)
-	fmt.Printf("Jobs     %d queued   %d running   %d free slots\n", p.Queued, p.Running, p.AvailableSlots)
+	kind := "Jobs"
+	if p.Endpoint != "" {
+		fmt.Println("Endpoint", p.Endpoint)
+		kind = "Requests"
+	}
+	fmt.Printf("%-8s %d queued   %d running   %d free slots\n", kind, p.Queued, p.Running, p.AvailableSlots)
+	if p.ZeroBlockedReason == "idle_timeout" {
+		fmt.Printf("Scale to zero in %s if still idle\n", max(0, time.Until(p.IdleDeadline).Round(100*time.Millisecond)))
+	} else if p.ZeroBlockedReason != "" {
+		fmt.Println("Scale to zero pending:", p.ZeroBlockedReason)
+	}
+	if len(p.UnknownWorkers) > 0 {
+		fmt.Println("Unknown activity:", strings.Join(p.UnknownWorkers, ", "), "— verify engine completion before using confirm-idle")
+	}
 	if t != nil {
 		fmt.Printf("Snapshot %s   %d bytes   %s\n", t.State, t.Bytes, t.Error)
 	}
@@ -242,4 +258,37 @@ func (c *client) wait(id string, timeout time.Duration) error {
 		}
 	}
 	return errors.New("wait timed out. Job was not canceled. Inspect with stz job " + id)
+}
+
+func (c *client) waitZero(timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	last := "waiting for first inventory"
+	for ctx.Err() == nil {
+		var p api.Pool
+		if _, err := c.request(ctx, "GET", "/pool", nil, &p); err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			return err
+		}
+		if p.WarmPool > 0 {
+			return errors.New("warm pool prevents scale to zero. Set startup.warmPool to 0")
+		}
+		if !p.ObservedAt.IsZero() && p.InventoryError == "" && p.Workers == 0 && p.Queued == 0 && p.Running == 0 && p.Target == 0 && p.Starting == 0 {
+			if c.json {
+				return emit(p)
+			}
+			fmt.Println("Scaled to zero")
+			return nil
+		}
+		if p.ZeroBlockedReason != "" {
+			last = p.ZeroBlockedReason
+		}
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
+	return fmt.Errorf("timed out waiting for zero workers (%s). Check stz status", last)
 }

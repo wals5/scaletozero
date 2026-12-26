@@ -8,6 +8,7 @@ import "errors"
 var ErrRejected = errors.New("worker rejected task")
 
 const (
+	DrainHeader    = "X-Stz-Drain" // Optional synchronous HTTP engine capability on successful readiness probes.
 	WorkerIDHeader = "X-Worker-ID"
 	TokenEnv       = "STZ_WORKER_TOKEN"
 	MaxBody        = 64 << 10
@@ -41,5 +42,5 @@ type Status struct {
 	Active           *int   `json:"active"` // nil represents unknown activity
 	Slots            int    `json:"slots"`
 	AdmissionBlocked bool   `json:"admission_blocked,omitempty"` // maintenance has paused new requests
-	Admissions       uint64 `json:"admissions"`                  // /work requests accepted since compute_ctl started
+	Admissions       uint64 `json:"admissions"`                  // Tasks or service requests accepted since compute_ctl started
 }

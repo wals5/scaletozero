@@ -52,3 +52,21 @@ func TestInvalidSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceValidation(t *testing.T) {
+	for _, config := range []string{
+		"scaling: {concurrency: 2, slots: 1}", "scaling: {minWorkers: 1}", "startup: {mode: cold}",
+		"runtime: {type: vm}\nstartup: {mode: cold, snapshotDir: /tmp}",
+		"runtime: {type: vm}\nstartup: {mode: suspended}",
+		"engine: {command: [/bin/example], readiness: {tcp: false}}",
+		"engine: {command: [/bin/example], readiness: {exec: []}}",
+		"engine: {command: [/bin/example], readiness: {tcp: true, http: {path: /health}}}",
+	} {
+		if !strings.HasPrefix(config, "engine:") {
+			config = "engine: {command: [engine]}\n" + config
+		}
+		if _, err := Decode([]byte(config)); err == nil {
+			t.Error("unexpected success", config)
+		}
+	}
+}

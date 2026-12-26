@@ -3,11 +3,14 @@ package vmruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/wals5/scaletozero/internal/protocol"
 	"github.com/wals5/scaletozero/internal/scaling/pressure"
+	"github.com/wals5/scaletozero/internal/vm/network"
 	"github.com/wals5/scaletozero/internal/vm/qmp"
 )
 
@@ -23,6 +26,7 @@ type PressureStatus struct {
 	FreeMiB      int64     `json:"free_mib"`
 	DirectScans  uint64    `json:"direct_scans"`
 	OOMKills     uint64    `json:"oom_kills"`
+	MemoryAlerts uint64    `json:"memory_alerts"`
 	Changes      uint64    `json:"changes"`
 	Failures     uint64    `json:"failures"`
 	LastAction   string    `json:"last_action,omitempty"`
@@ -30,10 +34,11 @@ type PressureStatus struct {
 }
 
 type autoControl struct {
-	cancel   context.CancelFunc
-	done     chan struct{}
-	revision uint64 // changed under Runtime.mu by other maintenance operations
-	stats    PressureStatus
+	cancel    context.CancelFunc
+	done      chan struct{}
+	revision  uint64 // changed under Runtime.mu by other maintenance operations
+	stats     PressureStatus
+	memoryMiB int64 // last verified size, owned by the sampler
 }
 
 // Each VM owns its sampling lifetime. A slow monitor cannot block dispatch,
@@ -43,19 +48,58 @@ func (r *Runtime) startPressure(m *machine, p pressure.Policy) {
 	m.auto = &autoControl{cancel: cancel, done: make(chan struct{}), stats: PressureStatus{State: "waiting", CPUPercent: -1}}
 	go func() {
 		defer close(m.auto.done)
-		ticker := time.NewTicker(p.Interval)
-		defer ticker.Stop()
 		var history pressure.History
 		var seen uint64
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				r.observePressure(ctx, m, p, &history, &seen)
+		next := time.Now().Add(p.Interval)
+		for ctx.Err() == nil {
+			until, stop := context.WithDeadline(ctx, next)
+			if !r.waitAlert(until, m, p) {
+				<-until.Done()
 			}
+			stop()
+			if ctx.Err() != nil {
+				return
+			}
+			next = time.Now().Add(p.Interval)
+			r.observePressure(ctx, m, p, &history, &seen)
 		}
 	}()
+}
+
+// An unsupported agent or a lost reply leaves the original timer intact.
+// No controller-side operation lock is held during the subscription. The
+// normal sampler verifies identity, workload and actual memory before acting.
+func (r *Runtime) waitAlert(ctx context.Context, m *machine, p pressure.Policy) bool {
+	mb := m.auto.memoryMiB
+	if mb == 0 || mb >= p.Max.MemoryMiB || p.Interval <= 500*time.Millisecond {
+		return false
+	}
+	r.mu.Lock()
+	listen := m.reduced && !m.standby && m.auto.stats.State != "idle"
+	r.mu.Unlock()
+	if !listen {
+		return false
+	}
+	url := fmt.Sprintf("http://%s/memory-pressure?below_mib=%d", m.gw.Address(network.Resources), max(96, mb/6))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+m.spec.Guest.Token)
+	req.Header.Set(protocol.WorkerIDHeader, m.instance.ID)
+	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return false
+	}
+	r.mu.Lock()
+	m.auto.stats.MemoryAlerts++
+	r.mu.Unlock()
+	return true
 }
 
 func (m *machine) stopPressure() {
@@ -127,6 +171,7 @@ func (r *Runtime) sampleActive(ctx, probe context.Context, m *machine, p pressur
 		r.mu.Unlock()
 		return
 	}
+	m.auto.memoryMiB = sample.MemoryMiB
 	d := h.Observe(p, sample)
 	r.mu.Lock()
 	stats := &m.auto.stats
@@ -151,6 +196,7 @@ func (r *Runtime) sampleActive(ctx, probe context.Context, m *machine, p pressur
 	err = r.adjustActive(ctx, m, c, p, sample, d)
 	now := time.Now()
 	if err == nil {
+		m.auto.memoryMiB = d.Target.MemoryMiB
 		h.Applied(now, p, sample, d.Target)
 	} else {
 		h.Changed(now, p, true)

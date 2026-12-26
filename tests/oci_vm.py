@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from local_cluster import wait
 
@@ -37,7 +37,17 @@ def python_image(tmp):
     copy(python)
     if python.name != "python3":
         (root / "usr/bin/python3").symlink_to(python.name)
-    for line in subprocess.check_output(["ldd", python], text=True).splitlines():
+    # Use the same application as the quick start, including SQLite.
+    # Include the shared libraries of Python's dynamic extension modules.
+    deps = subprocess.check_output([python, "-I", "-S", "-c",
+        "import http.server,sqlite3,json,sys;print(*{m.__file__ for m in sys.modules.values() if getattr(m,'__file__',None)})"
+    ], text=True).split()
+    modules = [name for name in deps if name.endswith(".so")]
+    for module in deps:
+        copy(Path(module))
+    for line in subprocess.check_output(["ldd", python, *modules], text=True).splitlines():
+        if line.endswith(":") or not line.strip():
+            continue
         lib = line.split("=>")[-1].strip().split()[0]
         if lib.startswith("/"):
             copy(Path(lib))
@@ -49,6 +59,8 @@ def python_image(tmp):
     (root / Path(stdlib).relative_to("/") / "lib-dynload").mkdir(exist_ok=True)
     app = root / "app"
     app.mkdir()
+    shutil.copyfile(ROOT / "examples/query.py", app / "query.py")
+    (app / "query.py").chmod(0o644)
     script = app / "uppercase.py"
     script.write_text("""import os
 assert os.getcwd() == '/app'
@@ -181,11 +193,49 @@ def run(tmp, store):
         cli("down")
 
 
+def service(tmp, ref):
+    """Let the controller build the image, then wake twice on a stable URL."""
+    cfg = tmp / "service.yaml"
+    sample = (ROOT / "examples/service-vm.yaml").read_text()
+    qemu = json.dumps(os.getenv("STZ_TEST_QEMU", "qemu-system-x86_64"))
+    sample = sample.replace("accel: tcg", f"accel: tcg, qemu: {qemu}")
+    sample = sample.replace("stz-query:dev", ref).replace("[python3,", "[python3, -S,")
+    sample = sample.replace(":8080", ":0").replace("idleTimeout: 15s", "idleTimeout: 2s")
+    cfg.write_text("listen: 127.0.0.1:0\n" + sample)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("STZ_", "AWS_"))}
+
+    def cli(*args):
+        return subprocess.check_output([ROOT / "bin/stz", *args], cwd=tmp, env=env, text=True, timeout=180)
+
+    try:
+        cli("up", "-f", "service.yaml")
+        endpoint = json.loads(cli("status", "--json"))["endpoint"]
+        api = json.loads((tmp / ".stz/run.json").read_text())["URL"]
+        previous = None
+        for expected, body, total in (("template", None, b"42\n"), ("snapshot", b"[3,5]", b"8\n")):
+            req = Request(endpoint + "/query", data=body)
+            with urlopen(req, timeout=120) as resp:
+                assert resp.read() == total
+            with urlopen(api + "/v1/vms", timeout=5) as resp:
+                vm, = json.load(resp)
+            assert vm["startup"] == expected and vm["uid"] != previous, vm
+            previous = vm["uid"]
+            cli("wait", "--zero", "--timeout", "30s")
+            assert json.loads(cli("status", "--json"))["endpoint"] == endpoint
+            print("service", expected, req.get_method(), "/query returned", int(total), "and scaled to zero")
+    except BaseException:
+        print(cli("logs"))
+        raise
+    finally:
+        cli("down")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="stz-oci-") as path:
         tmp = Path(path)
         with python_image(tmp) as ref:
             build(tmp, ref)
+            service(tmp, ref)
         # The guest must work even after the original Docker image is gone.
         with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as store:
             store.inputs, store.outputs = {}, {}

@@ -72,10 +72,16 @@ func (l Local) args(dir string, s Spec) ([]string, error) {
 	if err := os.WriteFile(dir+"/config", cfg, 0600); err != nil {
 		return nil, err
 	}
+	accel := l.Accel
+	if accel == "tcg" {
+		// Software emulation is for development. Schedule all vCPUs on
+		// one translation thread to avoid secondary CPU timer stalls.
+		accel = "tcg,thread=single"
+	}
 	args := []string{
 		"-no-user-config", "-nodefaults", "-no-reboot", "-only-migratable",
 		"-display", "none", "-serial", "stdio", "-monitor", "none",
-		"-machine", "q35", "-accel", l.Accel, "-cpu", "qemu64",
+		"-machine", "q35", "-accel", accel, "-cpu", "qemu64",
 		"-smp", strconv.Itoa(s.CPUs), "-m", fmt.Sprintf("%dM", s.MemoryMiB),
 		"-kernel", l.Kernel, "-initrd", l.Initrd, "-append", "console=ttyS0 panic=1",
 		"-fw_cfg", "name=opt/stz/config,file=" + dir + "/config",

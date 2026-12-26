@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -71,6 +72,17 @@ func Pair(t *testing.T) *Cluster {
 // PairWithInitrd supplies both private daemons with the same test guest.
 func PairWithInitrd(t *testing.T, initrd string) *Cluster {
 	t.Helper()
+	return pair(t, initrd, 0, 0)
+}
+
+// PairWithCapacity starts two real daemons with identical admission budgets.
+func PairWithCapacity(t *testing.T, cpus, memoryMiB int) *Cluster {
+	t.Helper()
+	return pair(t, "../../bin/vm/initramfs.cpio.gz", cpus, memoryMiB)
+}
+
+func pair(t *testing.T, initrd string, cpus, memoryMiB int) *Cluster {
+	t.Helper()
 	// Keep QEMU's private Unix socket names short even in nested tests.
 	tmp, err := os.MkdirTemp("", "stz-nodes-")
 	if err != nil {
@@ -103,10 +115,14 @@ func PairWithInitrd(t *testing.T, initrd string) *Cluster {
 	}
 	endpoints := make(map[string]string)
 	for _, name := range []string{"a", "b"} {
-		d := startNodeDaemon(t, filepath.Join(dir, name), "--listen=127.0.0.1:0",
-			"--ca="+ca, "--cert="+server+".crt", "--key="+server+".key",
-			"--kernel=../../bin/vm/bzImage", "--initrd="+initrd,
-			"--accel="+accel, "--qemu="+qemu)
+		args := []string{"--listen=127.0.0.1:0",
+			"--ca=" + ca, "--cert=" + server + ".crt", "--key=" + server + ".key",
+			"--kernel=../../bin/vm/bzImage", "--initrd=" + initrd,
+			"--accel=" + accel, "--qemu=" + qemu}
+		if cpus != 0 || memoryMiB != 0 {
+			args = append(args, "--capacity-cpus="+strconv.Itoa(cpus), "--capacity-memory-mib="+strconv.Itoa(memoryMiB))
+		}
+		d := startNodeDaemon(t, filepath.Join(dir, name), args...)
 		checkNodeAuth(t, d.Endpoint, ca, server, client)
 		c.Nodes[name] = d
 		c.Hosts[name] = c.Client(t, d.Endpoint)

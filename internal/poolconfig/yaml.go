@@ -4,6 +4,7 @@ package poolconfig
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,9 @@ type Config struct {
 }
 
 var fields = map[string]string{
+	"endpoint.requestTimeout": "work-timeout", "endpoint.listen": "endpoint", "endpoint.protocol": "endpoint-protocol", "endpoint.maxPending": "max-pending", "endpoint.waitTimeout": "wait-timeout",
+	"engine.port": "engine-port", "engine.readiness.http.path": "ready-path", "engine.readiness.tcp": "probe", "engine.readiness.exec": "probe-exec",
+	"scaling.concurrency": "slots", "scaling.minWorkers": "", "startup.timeout": "startup-timeout", "startup.mode": "",
 	"name": "name", "listen": "listen", "database": "db", "adoptLegacyDatabase": "adopt-legacy-db",
 	"runtime.type": "runtime", "runtime.accel": "vm-accel", "runtime.qemu": "vm-qemu", "runtime.kernel": "vm-kernel", "runtime.initrd": "vm-initrd", "runtime.hosts": "vm-hosts", "runtime.ports": "vm-ports",
 	"runtime.namespace": "namespace", "runtime.pool": "pool", "runtime.tokenSecret": "token-secret", "runtime.wrapperImage": "wrapper-image",
@@ -82,7 +86,7 @@ func list(key string, n *yaml.Node) ([]string, error) {
 	}
 	var out []string
 	for _, a := range n.Content {
-		if a.Kind != yaml.ScalarNode || a.Value == "" || (a.Tag != "!!str" && !(key == "runtime.ports" && a.Tag == "!!int")) || (key != "engine.command" && strings.Contains(a.Value, ",")) {
+		if a.Kind != yaml.ScalarNode || a.Value == "" || (a.Tag != "!!str" && !(key == "runtime.ports" && a.Tag == "!!int")) || (key != "engine.command" && key != "engine.readiness.exec" && strings.Contains(a.Value, ",")) {
 			return nil, fmt.Errorf("line %d: invalid %s entry, quote command arguments", a.Line, key)
 		}
 		out = append(out, a.Value)
@@ -109,6 +113,9 @@ func Decode(data []byte) (Config, error) {
 		return cfg, err
 	}
 	delete(m, "engine.command")
+	if err := serviceOptions(m, &cfg); err != nil {
+		return cfg, err
+	}
 	keys := make([]string, 0, len(m))
 	for key := range m {
 		keys = append(keys, key)
@@ -135,6 +142,10 @@ func Decode(data []byte) (Config, error) {
 			value = strings.Join(entries, ",")
 		} else if v.Kind != yaml.ScalarNode || strings.TrimSpace(value) == "" {
 			return cfg, fmt.Errorf("line %d: %s needs a scalar value", v.Line, key)
+		}
+		if key == "engine.image" && m["runtime.type"] != nil && m["runtime.type"].Value == "vm" {
+			cfg.Args = append(cfg.Args, "--vm-image="+value)
+			continue
 		}
 		if key == "storage.type" {
 			continue
@@ -176,4 +187,79 @@ func Decode(data []byte) (Config, error) {
 	}
 	cfg.Args = append(append(cfg.Args, "--"), cmd...)
 	return cfg, nil
+}
+
+// Translate shorthand only when its meaning is unambiguous. The controller
+// validates runtime constraints for both the YAML and the direct flag API.
+func serviceOptions(m map[string]*yaml.Node, cfg *Config) error {
+	service := m["engine.adapter"] != nil && m["engine.adapter"].Value == "service"
+	if service && m["jobs.timeout"] != nil {
+		return errors.New("set endpoint.requestTimeout for an HTTP service")
+	}
+	if !service && m["endpoint.requestTimeout"] != nil {
+		return errors.New("endpoint.requestTimeout requires engine.adapter service")
+	}
+	if service && m["runtime.type"] != nil && m["runtime.type"].Value == "vm" && m["scaling.vertical.enabled"] == nil && (m["resources.cpu.min"] != nil || m["resources.memory.min"] != nil) {
+		cfg.Args = append(cfg.Args, "--vm-auto-resize=true")
+	}
+	if m["scaling.slots"] != nil && m["scaling.concurrency"] != nil {
+		return errors.New("choose scaling.concurrency or scaling.slots")
+	}
+	if n := m["scaling.minWorkers"]; n != nil {
+		if n.Value != "0" {
+			return errors.New("scaling.minWorkers must be 0. Use startup.warmPool for a VM reserve")
+		}
+		if w := m["startup.warmPool"]; w != nil && w.Value != "0" {
+			return errors.New("a warm pool prevents scaling to zero")
+		}
+		delete(m, "scaling.minWorkers")
+	}
+	if mode := m["startup.mode"]; mode != nil {
+		if rt := m["runtime.type"]; rt == nil || rt.Value != "vm" {
+			return errors.New("startup.mode requires a VM runtime")
+		}
+		switch mode.Value {
+		case "snapshot":
+			if m["startup.snapshotDir"] == nil {
+				cfg.Args = append(cfg.Args, "--vm-snapshot-dir=.")
+			}
+		case "cold":
+			if m["startup.snapshotDir"] != nil {
+				return errors.New("startup.mode cold conflicts with snapshotDir")
+			}
+		default:
+			return errors.New("startup.mode must be cold or snapshot")
+		}
+		delete(m, "startup.mode")
+	}
+	var selected string
+	for _, key := range []string{"engine.readyPath", "engine.readiness.http.path", "engine.readiness.tcp", "engine.readiness.exec"} {
+		n := m[key]
+		if n == nil {
+			continue
+		}
+		if selected != "" {
+			return fmt.Errorf("choose just one readiness probe, found %s and %s", selected, key)
+		}
+		selected = key
+		switch key {
+		case "engine.readiness.http.path":
+			cfg.Args = append(cfg.Args, "--probe=http")
+		case "engine.readiness.tcp":
+			if n.Tag != "!!bool" || n.Value != "true" {
+				return errors.New("engine.readiness.tcp must be true")
+			}
+			cfg.Args = append(cfg.Args, "--probe=tcp")
+			delete(m, key)
+		case "engine.readiness.exec":
+			argv, err := list(key, n)
+			if err != nil {
+				return err
+			}
+			b, _ := json.Marshal(argv)
+			cfg.Args = append(cfg.Args, "--probe=exec", "--probe-exec="+string(b))
+			delete(m, key)
+		}
+	}
+	return nil
 }

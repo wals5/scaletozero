@@ -178,6 +178,19 @@ func (r *Runtime) instance(p *v1.Pod) (runtime.Instance, error) {
 }
 
 func (r *Runtime) Delete(ctx context.Context, instance runtime.Instance) error {
+	return r.delete(ctx, instance, false)
+}
+
+// CancelPending withdraws an allocation that could not start. A failed
+// health check on a running Pod is never grounds to bypass drain.
+func (r *Runtime) CancelPending(ctx context.Context, instance runtime.Instance) error {
+	if instance.URL != "" {
+		return errors.New("cannot withdraw an addressed Pod")
+	}
+	return r.delete(ctx, instance, true)
+}
+
+func (r *Runtime) delete(ctx context.Context, instance runtime.Instance, pendingOnly bool) error {
 	if instance.UID == "" || len(validation.IsDNS1123Label(instance.ID)) > 0 {
 		return errors.New("worker deletion requires ID and UID")
 	}
@@ -186,6 +199,17 @@ func (r *Runtime) Delete(ctx context.Context, instance runtime.Instance) error {
 	if err == nil {
 		if _, err := r.instance(pod); err != nil {
 			return err
+		}
+		if pendingOnly {
+			if string(pod.UID) != instance.UID || pod.ResourceVersion == "" ||
+				pod.Status.Phase != v1.PodPending || pod.Status.PodIP != "" || len(pod.Status.PodIPs) > 0 {
+				return fmt.Errorf("pod %s is no longer an unaddressed pending allocation", instance.ID)
+			}
+			for _, c := range pod.Status.ContainerStatuses {
+				if c.State.Waiting == nil || c.ContainerID != "" || c.RestartCount != 0 {
+					return fmt.Errorf("pod %s may have started its worker", instance.ID)
+				}
+			}
 		}
 		err = r.pods.Delete(ctx, instance.ID, metav1.DeleteOptions{
 			Preconditions: &metav1.Preconditions{UID: ptr.To(types.UID(instance.UID)), ResourceVersion: &pod.ResourceVersion},

@@ -180,12 +180,14 @@ func TestActivePressure(t *testing.T) {
 	api.assertSize(vm, low.Size)
 	s.drive(job.Attempt, 0, 284)
 	grown := api.pressure(vm, func(p vmruntime.PressureStatus) bool { return p.MemoryMiB == 512 })
-	if grown.Changes != 6 || grown.LastAction != "grow_memory" || grown.Failures != 0 {
+	// Touching 284 MiB can also saturate the remaining CPU under TCG.
+	// Allow exactly one change per resource that actually grew.
+	if grown.Changes != low.Changes+1+uint64(grown.CPUs-low.CPUs) || grown.LastAction != "grow_memory" || grown.Failures != 0 || grown.OOMKills != 0 {
 		t.Fatal(grown)
 	}
 	// With high memory use, even a whole low CPU window cannot shrink RAM.
 	steady := api.pressure(vm, func(p vmruntime.PressureStatus) bool { return p.ObservedAt.Sub(grown.ObservedAt) > 5*time.Second })
-	if steady.Changes != grown.Changes || steady.MemoryMiB != 512 {
+	if steady.Changes != grown.Changes || steady.MemoryMiB != 512 || steady.Failures != 0 || steady.OOMKills != 0 {
 		t.Fatal(steady)
 	}
 

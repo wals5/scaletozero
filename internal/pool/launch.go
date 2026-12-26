@@ -54,8 +54,24 @@ func (c *Controller) provision(ctx context.Context, view *Snapshot, missing int,
 		return
 	}
 	for missing > 0 && ctx.Err() == nil {
+		if c.service != nil {
+			// A slow Create can outlive the whole burst. Do not start the
+			// rest of the batch once the waiting clients have gone.
+			view.Queued, _ = c.service.Counts()
+			view.Target = c.policy.Target(view.Queued, view.Running)
+			if view.Target <= view.Workers-view.Draining-view.Unavailable {
+				break
+			}
+		}
 		if c.creating == "" {
 			c.creating = "stz-" + protocol.NewID()
+		}
+		// Do not report a stale zero inventory during slow placement.
+		if view.Workers == 0 {
+			pending := *view
+			pending.Starting++
+			pending.ZeroBlockedReason = "starting"
+			c.publish(pending, clock())
 		}
 		instance, err := c.runtime.Create(ctx, c.creating)
 		if err != nil {

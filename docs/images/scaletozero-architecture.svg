@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
      width="1480" height="2924" viewBox="0 0 1480 2924" role="img" aria-labelledby="title desc">
   <title id="title">ScaleToZero · Engine-independent compute</title>
-  <desc id="desc">The stz CLI connects to the controller and submits work. A YAML pool config names one engine revision. The controller verifies the revision before opening its queue for dispatch. The command adapter streams objects through stdin and stdout. A resident HTTP service owns its own data transfer. A Kubernetes init container can install the supervisor. A local Docker image can supply the VM root filesystem. A queue commit wakes the scheduler even at zero workers. When enabled, a warm pool supplies ready slots and replenishes them. At zero VMs a new guest can restore a pristine snapshot, update its clock and bind a new worker ID, or start cold. The autoscaler chooses a target and the reconciler asks the runtime to start processes, Pods or VMs. In each worker compute_ctl launches and supervises a stateless engine. The dispatcher waits for readiness before sending work. Engines access object storage directly. Fresh workload signals guide scaling. Draining blocks new assignments before termination. At zero workers the external trigger remains available. While tasks run, guest pressure drives CPU hotplug and bounded balloon steps. The controller checks free memory after each step and attempts to restore RAM if pressure rises. Optional VM standby reduces CPUs and memory during inactivity, then restores capacity before the next assignment. For VM migration a stable gateway retains TCP forwarding and NAT. The controller copies guest state to a paused target, switches the NIC, resumes the target and releases the source. A lost host requires a new attempt on a replacement VM.</desc>
+  <desc id="desc">A single controller hosts a pool in one of two modes. An ordinary HTTP request reaches the built-in proxy on a fixed port. The endpoint manager holds a bounded queue and leases a worker slot until the response finishes. HTTP traffic streams through compute_ctl without replay. For batch work the job API stores object keys in a durable queue and commits one output per job. Either demand source wakes the same scheduler from zero. A process, Kubernetes Pod or Linux VM runs compute_ctl and an engine. The supervisor checks readiness, tracks active calls and drains before shutdown. A Kubernetes init container can install the supervisor. A local image can supply the VM filesystem. Engines access object storage directly. With no active or pending work and no warm reserve, idle workers disappear. The controller keeps the service URL or job queue available. A new VM can boot cold or restore a pristine template and bind a fresh worker identity. A warm reserve keeps additional VMs running. Optional host budgets reserve CPU and RAM. Automatic balancing can move a busy VM to a host with capacity. The per-VM gateway preserves TCP forwarding and outbound NAT during a planned move, then disappears on scale to zero. Guest pressure and low memory alerts guide online CPU and memory changes.</desc>
   <defs>
     <style>
       text { font-family: Inter, "Segoe UI", Arial, "Liberation Sans", sans-serif; font-size: 22px; fill: #edf5ff }
@@ -66,46 +66,53 @@
 
   <rect width="1480" height="2924" rx="20" fill="#0b1523"/>
   <text x="26" y="46" class="title">ScaleToZero <tspan class="green">· Engine-independent compute</tspan></text>
-  <text x="1454" y="44" text-anchor="end" class="section blue">STATELESS WORKERS</text>
+  <text x="1454" y="44" text-anchor="end" class="code blue">stz up -f compute.yaml</text>
 
+  <!-- Each controller exposes one application path. Both paths can wake an empty pool. -->
   <g id="entry">
-    <rect x="24" y="70" width="1432" height="198" rx="16" class="base"/>
-    <text x="46" y="103" class="section blue">USER INTERFACE · POOL CONFIGURATION</text>
-    <text x="1434" y="103" class="note" text-anchor="end">One controller per pool</text>
+    <rect x="24" y="70" width="704" height="198" rx="16" class="base"/>
+    <text x="46" y="103" class="section green">SERVICE MODE · FIXED HTTP ENDPOINT</text>
+    <rect x="752" y="70" width="704" height="198" rx="16" class="base"/>
+    <text x="774" y="103" class="section blue">JOB MODE · DURABLE QUEUE</text>
     <g text-anchor="middle">
-      <rect x="46" y="122" width="368" height="126" rx="12" class="control"/>
-      <text x="230" y="157" class="name blue">stz CLI + pool.yaml</text>
-      <text x="230" y="194" class="note">Submit · wait · cancel · retry</text>
-      <text x="230" y="225" class="note">Inspect slots and job history</text>
-      <rect x="510" y="122" width="422" height="126" rx="12" class="control"/>
-      <text x="721" y="157" class="name blue">Controller preflight</text>
-      <text x="721" y="194" class="note">Validate runtime and artifacts</text>
-      <text x="721" y="225" class="note">Match revision before recovery</text>
-      <rect x="1028" y="122" width="406" height="126" rx="12" class="meta"/>
-      <text x="1231" y="157" class="name purple">Engine packaging</text>
-      <text x="1231" y="194" class="note">Pod · install compute_ctl at init</text>
-      <text x="1231" y="225" class="note">VM · image to guest filesystem</text>
+      <rect x="46" y="122" width="240" height="126" rx="12" class="runtime"/>
+      <text x="166" y="157" class="name">HTTP client</text>
+      <text x="166" y="194" class="code green">GET /query</text>
+      <text x="166" y="225" class="note">127.0.0.1:8080</text>
+      <rect x="374" y="122" width="332" height="126" rx="12" class="control"/>
+      <text x="540" y="157" class="name green">HTTP proxy</text>
+      <text x="540" y="194" class="note">Bounded queue + timeout</text>
+      <text x="540" y="225" class="note">Stream responses · no replay</text>
+      <rect x="774" y="122" width="240" height="126" rx="12" class="control"/>
+      <text x="894" y="157" class="name">Job client</text>
+      <text x="894" y="194" class="code blue">POST /v1/jobs</text>
+      <text x="894" y="225" class="note">Job ID + object key</text>
+      <rect x="1102" y="122" width="332" height="126" rx="12" class="control"/>
+      <text x="1268" y="157" class="name blue">Job API + store</text>
+      <text x="1268" y="194" class="note">Commit before reply</text>
+      <text x="1268" y="225" class="note">FIFO · retries · history</text>
     </g>
-    <path class="wire request" d="M416 185H504"/>
-    <path class="wire signal" d="M1026 185H938"/>
-    <path class="wire request" d="M164 249V324"/>
-    <text x="181" y="306" class="link blue">Job API</text>
-    <path class="wire request" d="M721 249V324"/>
-    <text x="739" y="306" class="link blue">Validated settings</text>
-    <path class="wire signal" d="M1318 249V324"/>
-    <text x="1300" y="306" class="link purple" text-anchor="end">Worker image</text>
+    <path class="wire task" d="M288 167H369"/>
+    <path class="wire task" d="M372 202H291"/>
+    <path class="wire request" d="M1016 167H1097"/>
+    <path class="wire request" d="M1100 202H1019"/>
+    <path class="wire request" d="M1268 249V302H546"/>
+    <text x="1248" y="292" text-anchor="end" class="link blue">Queue event</text>
+    <path class="wire request" d="M540 249V302H164V325"/>
+    <circle cx="540" cy="302" r="5" class="blue"/>
+    <text x="520" y="292" text-anchor="end" class="link green">Request a slot</text>
   </g>
   <g transform="translate(0 260)">
   <!-- Demand is observable even when the worker pool is empty. -->
   <g id="control-plane">
     <rect x="24" y="70" width="1432" height="176" rx="16" class="base"/>
-    <text x="46" y="102" class="section blue">SHARED CONTROL PLANE</text>
-    <text x="1434" y="102" text-anchor="end" class="note">Available at zero workers</text>
+    <text x="46" y="102" class="section blue">CONTROLLER · ONE PROCESS PER POOL</text>
+    <text x="1434" y="102" text-anchor="end" class="note">Built-in proxy or job API stays online at zero workers</text>
     <g text-anchor="middle">
       <rect x="46" y="122" width="242" height="102" rx="12" class="control"/>
       <use xlink:href="#queue" transform="translate(63 142) scale(.75)" color="#a7d3ff"/>
-      <text x="186" y="167" class="name">Job store</text>
-      <text x="167" y="200" class="note">FIFO + events</text>
+      <text x="186" y="167" class="name">Demand</text>
+      <text x="167" y="200" class="note">Waiting + active</text>
       <rect x="454" y="122" width="250" height="102" rx="12" class="control"/>
       <text x="579" y="164" class="name">Autoscaler</text>
       <text x="579" y="200" class="note">Demand + reserve</text>
@@ -118,7 +125,7 @@
     </g>
     <path class="wire request" d="M289 183H449"/>
     <circle cx="317" cy="155" r="15" class="blue"/><text x="317" y="162" class="num">1</text>
-    <text x="341" y="162" class="link blue">Job event</text>
+    <text x="341" y="162" class="link blue">Wake</text>
     <path class="wire request" d="M705 183H849"/>
     <circle cx="732" cy="155" r="15" class="blue"/><text x="732" y="162" class="num">2</text>
     <text x="756" y="162" class="link blue">Target</text>
@@ -134,17 +141,17 @@
     <rect x="468" y="397" width="604" height="258" rx="12" class="supervisor"/>
     <use xlink:href="#sliders" transform="translate(492 418) scale(.86)" color="#6ce9c3"/>
     <text x="547" y="447" class="code green" style="font-size:30px">compute_ctl</text>
-    <text x="1048" y="445" text-anchor="end" class="note">Worker supervisor</text>
+    <text x="1048" y="445" text-anchor="end" class="note">HTTP · TCP · exec probes</text>
     <path d="M490 468H1050" stroke="#318f7c" stroke-width="1.8"/>
     <g text-anchor="middle">
       <text x="625" y="502" class="link green">Process supervisor</text>
       <text x="625" y="533" class="note">Launch · signal · reap</text>
       <text x="912" y="502" class="link green">Activity monitor</text>
-      <text x="912" y="533" class="note">Probes + active calls</text>
+      <text x="912" y="533" class="note">Track active requests</text>
       <path d="M769 484V543" stroke="#318f7c" stroke-width="1.8"/>
       <rect x="490" y="564" width="560" height="69" rx="10" class="meta"/>
-      <text x="770" y="592" class="link purple">Select one engine contract</text>
-      <text x="770" y="619" class="note">HTTP service   ·   Command adapter</text>
+      <text x="770" y="592" class="link purple">Engine adapter</text>
+      <text x="770" y="619" class="note">Forward application requests or run tasks</text>
     </g>
     <path class="wire task" d="M562 656V745"/>
     <circle cx="592" cy="702" r="15" class="green"/><text x="592" y="709" class="num">4</text>
@@ -158,17 +165,19 @@
     <text x="1048" y="801" text-anchor="end" class="note">Child process</text>
     <path d="M490 825H1050" stroke="#318f7c" stroke-width="1.8"/>
     <g text-anchor="middle">
-      <text x="624" y="862" class="link">HTTP service</text>
-      <text x="624" y="896" class="note">/ready + /work</text>
-      <text x="911" y="862" class="link">Command</text>
-      <text x="911" y="896" class="note">stdin → stdout</text>
-      <path d="M769 842V903" stroke="#318f7c" stroke-width="1.8"/>
+      <text x="582" y="862" class="link">Service</text>
+      <text x="582" y="896" class="note">App routes</text>
+      <text x="770" y="862" class="link">HTTP job</text>
+      <text x="770" y="896" class="note">POST /work</text>
+      <text x="957" y="862" class="link">Command</text>
+      <text x="957" y="896" class="note">stdin → stdout</text>
+      <path d="M676 842V903M863 842V903" stroke="#318f7c" stroke-width="1.8"/>
       <rect x="490" y="927" width="560" height="45" rx="8" class="data" stroke-dasharray="8 6"/>
       <text x="770" y="956" class="link gold">Disposable cache + temporary output</text>
     </g>
   </g>
 
-  <!-- Control requests go to the supervisor. The wrapper forwards task descriptors to the engine. -->
+  <!-- The supervisor tracks both application traffic and task execution. -->
   <g id="control-paths">
     <path d="M1318 225V426H1077" class="wire request"/>
     <circle cx="1149" cy="396" r="15" class="blue"/><text x="1149" y="403" class="num">3</text>
@@ -192,17 +201,17 @@
       <text x="164" y="481" class="note">Check worker ID,</text>
       <text x="164" y="510" class="note">capacity and</text>
       <text x="164" y="539" class="note">available slots</text>
-      <text x="164" y="589" class="link blue">Lease one task</text>
+      <text x="164" y="589" class="link blue">Reserve one slot</text>
       <path class="wire request" d="M164 617V700"/>
       <text x="184" y="668" class="link blue" text-anchor="start">Track</text>
       <rect x="44" y="705" width="240" height="288" rx="12" class="control"/>
-      <text x="164" y="750" class="name">Work tracking</text>
-      <text x="164" y="796" class="note">Keep the lease</text>
-      <text x="164" y="826" class="note">through commit</text>
+      <text x="164" y="750" class="name">Endpoint lease</text>
+      <text x="164" y="796" class="note">Hold until the</text>
+      <text x="164" y="826" class="note">response ends</text>
       <path d="M65 852H263" stroke="#5481a8" stroke-width="1.5"/>
-      <text x="164" y="893" class="note">Publish one key</text>
-      <text x="164" y="923" class="note">per job in the</text>
-      <text x="164" y="953" class="note">queue database</text>
+      <text x="164" y="893" class="link blue">Job attempt</text>
+      <text x="164" y="923" class="note">Commit one result</text>
+      <text x="164" y="953" class="note">per job ID</text>
     </g>
     <path class="wire signal" d="M467 507H289"/>
     <text x="376" y="485" text-anchor="middle" class="link purple">Ready</text>
@@ -210,7 +219,7 @@
     <circle cx="320" cy="564" r="15" class="green"/><text x="320" y="571" class="num">5</text>
     <text x="344" y="571" class="link green">Dispatch</text>
     <path class="wire task" d="M467 638H378V779H289"/>
-    <text x="376" y="813" text-anchor="middle" class="link green">Result key</text>
+    <text x="376" y="813" text-anchor="middle" class="link green">Reply or key</text>
   </g>
 
   <!-- Safety checks are policy conditions, not another in-container service. -->
@@ -247,23 +256,23 @@
       <text x="566" y="1201" class="note">Immutable keys</text>
       <text x="566" y="1237" class="code gold">inputs/hour=09/</text>
       <rect x="790" y="1124" width="644" height="139" rx="12" class="data"/>
-      <text x="1112" y="1165" class="name gold">Attempt output</text>
+      <text x="1112" y="1165" class="name gold">Job output</text>
       <text x="1112" y="1201" class="note">Each retry writes a new object</text>
       <text x="1112" y="1237" class="code gold">results/{job}/{attempt}/data</text>
     </g>
     <path class="wire object" d="M566 1123V998"/>
     <text x="544" y="1067" text-anchor="end" class="link gold">Read input</text>
     <path class="wire object" d="M943 994V1119"/>
-    <text x="921" y="1067" text-anchor="end" class="link gold">Write output</text>
+    <text x="921" y="1067" text-anchor="end" class="link gold">Write job output</text>
   </g>
-  <!-- Queue events drive both the zero-VM path and a live reserve. -->
+  <!-- Both modes share the VM wake and reserve policy. -->
   <g id="vm-wake">
     <rect x="24" y="1310" width="1432" height="380" rx="16" class="base"/>
     <text x="48" y="1353" class="section blue">VM STARTUP · EVENT-DRIVEN DISPATCH</text>
     <text x="1432" y="1353" text-anchor="end" class="note">One template per engine revision</text>
     <g text-anchor="middle">
       <rect x="48" y="1436" width="276" height="144" rx="12" class="control"/>
-      <text x="186" y="1475" class="link blue">Queue commit</text>
+      <text x="186" y="1475" class="link blue">HTTP request or job</text>
       <text x="186" y="1513" class="note">Wake the scheduler</text>
       <text x="186" y="1548" class="note">Check free slots</text>
 
@@ -284,7 +293,7 @@
       <rect x="1099" y="1436" width="333" height="144" rx="12" class="supervisor"/>
       <text x="1265" y="1475" class="link green">Ready to dispatch</text>
       <text x="1265" y="1513" class="note">Verify ID and readiness</text>
-      <text x="1265" y="1548" class="note">Claim job · POST /work</text>
+      <text x="1265" y="1548" class="note">Lease a slot or claim a job</text>
       <text x="740" y="1674" class="note">Capture once before any task · every clone gets its own gateway · failed restore falls back to cold boot</text>
     </g>
   </g>
@@ -293,7 +302,7 @@
   <g id="vm-network" transform="translate(0 404)">
     <rect x="24" y="1310" width="1432" height="858" rx="16" class="base"/>
     <text x="48" y="1354" class="section blue">VM RUNTIME · PLACEMENT AND LIVE MIGRATION</text>
-    <text x="1432" y="1354" text-anchor="end" class="note">Same worker UID, guest IP and MAC across hosts</text>
+    <text x="1432" y="1354" text-anchor="end" class="note">Optional host budgets reserve CPU and RAM before launch</text>
     <g text-anchor="middle">
       <rect x="48" y="1384" width="378" height="262" rx="14" class="runtime"/>
       <text x="237" y="1424" class="section green">SOURCE · HOST A</text>
@@ -305,7 +314,7 @@
 
       <rect x="534" y="1384" width="412" height="262" rx="14" class="control"/>
       <text x="740" y="1424" class="section blue">CONTROLLER HOST</text>
-      <text x="740" y="1463" class="name">Stable gateway</text>
+      <text x="740" y="1463" class="name">Per-VM gateway</text>
       <text x="740" y="1503" class="note">Inbound TCP · outbound NAT</text>
       <text x="740" y="1536" class="note">Forwarding stays in place</text>
       <path d="M558 1560H922" stroke="#5481a8" stroke-width="1.8"/>
@@ -339,25 +348,25 @@
       <text x="203" y="1824" class="link blue">Automatic standby</text>
       <text x="203" y="1860" class="note">Idle → reduce CPU and RAM</text>
       <text x="203" y="1891" class="note">Restore before dispatch</text>
-      <text x="561" y="1824" class="link purple">Pre-copy failure</text>
-      <text x="561" y="1860" class="note">Discard the paused target</text>
-      <text x="561" y="1891" class="note">Keep the source link</text>
+      <text x="561" y="1824" class="link purple">Optional balancing</text>
+      <text x="561" y="1860" class="note">Check host pressure</text>
+      <text x="561" y="1891" class="note">Move to available capacity</text>
       <text x="919" y="1824" class="link gold">Host loss</text>
-      <text x="919" y="1860" class="note">Boot on a fallback host</text>
-      <text x="919" y="1891" class="note">New UID and attempt</text>
+      <text x="919" y="1860" class="note">HTTP connections close</text>
+      <text x="919" y="1891" class="note">Jobs can retry on a new VM</text>
       <text x="1277" y="1824" class="link green">Scale to zero</text>
-      <text x="1277" y="1860" class="note">Drain and power off</text>
-      <text x="1277" y="1891" class="note">Release ports and lease</text>
+      <text x="1277" y="1860" class="note">Release gateway and lease</text>
+      <text x="1277" y="1891" class="note">Keep the service URL</text>
     </g>
     <g id="active-resize">
       <path d="M48 1918H1432" stroke="#46627d" stroke-width="1.8"/>
       <text x="48" y="1953" class="section blue">ACTIVE VM RESIZING · OPTIONAL</text>
-      <text x="1432" y="1953" class="note" text-anchor="end">Existing tasks continue · restore full size before new work</text>
+      <text x="1432" y="1953" class="note" text-anchor="end">Active requests continue · restore full size before new work</text>
       <g text-anchor="middle">
         <rect x="48" y="1974" width="403" height="132" rx="12" class="runtime"/>
         <text x="249" y="2010" class="link green">Linux guest + QMP</text>
-        <text x="249" y="2046" class="note">CPU time · free and available RAM</text>
-        <text x="249" y="2080" class="note">Reclaim · OOM · balloon size</text>
+        <text x="249" y="2046" class="note">CPU time · memory · balloon size</text>
+        <text x="249" y="2080" class="note">Reclaim · low memory alert</text>
 
         <path d="M452 2040H529" class="wire signal"/>
         <rect x="534" y="1974" width="412" height="132" rx="12" class="meta"/>

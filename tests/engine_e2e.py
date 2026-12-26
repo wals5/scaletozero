@@ -5,10 +5,11 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 from threading import Event, Thread
 
-from local_cluster import check_exited, controller, wait
+from local_cluster import BIN, check_exited, controller, wait
 
 
 def reached(path):
@@ -139,6 +140,67 @@ def exercise(root, mode):
         assert not (root / "leak").exists(), "controller credentials reached the engine"
 
 
+def startup_canceled(root):
+    flags = ("--ready-path=/engine/warm", "--startup-timeout=1s", "--drain-path=/not-available")
+    cmd = [sys.executable, Path(__file__).resolve(), "serve", root, "accepted"]
+    with controller(root, command=cmd, flags=flags, max_workers=1, idle="200ms") as client:
+        client.submit("unused", "inputs/file")
+        reached(root / "warming")
+        old = client.pool(1, 0, queued=1, target=1)
+        cli(client, "cancel", "unused")
+        client.pool(0, 0)
+        check_exited(old)
+        assert client.job("unused")["attempts"] == 0
+
+
+def cli(client, *args, error=None):
+    env = dict(os.environ, STZ_URL="http://" + client.address, STZ_API_TOKEN=client.token or "")
+    result = subprocess.run([BIN / "stz", *args], env=env, capture_output=True, text=True, timeout=15)
+    if error is None:
+        assert result.returncode == 0, result
+    else:
+        assert result.returncode and error in result.stderr, result
+
+
+def manual_recovery(root):
+    (root / "inputs").mkdir()
+    (root / "inputs/data").write_bytes(b"query")
+    (root / "ready").touch()
+    cmd = [sys.executable, Path(__file__).resolve(), "serve", root, "accepted"]
+    flags = ("--ready-path=/engine/warm", "--work-path=/engine/reverse")
+    with controller(root, command=cmd, flags=flags, max_workers=1, idle="200ms") as client:
+        client.submit("uncertain", "inputs/data")
+        reached(root / "first")
+        state = wait("unknown activity", lambda: client.request("/v1/pool")[1],
+                     lambda s: s["unknown_activity"] == 1)
+        worker, = state["unknown_workers"]
+        cli(client, "confirm-idle", worker, error="verify")
+        cli(client, "cancel", "uncertain")
+        state = wait("no demand", lambda: client.request("/v1/pool")[1], lambda s: s["target"] == 0)
+        assert state["zero_blocked_reason"] == "activity_unknown", state
+        cli(client, "wait", "--zero", "--timeout", "300ms", error="activity_unknown")
+        (root / "finish").touch()
+        reached(root / (root / "first").read_text())
+        cli(client, "confirm-idle", worker, "--verified")
+        client.pool(0, 0)
+        client.submit("next", "inputs/data")
+        assert client.finished("next")["worker"] != worker
+        client.pool(0, 0)
+
+
+def automatic_recovery(root):
+    (root / "inputs").mkdir()
+    (root / "inputs/data").write_bytes(b"example")
+    cmd = [BIN / "object-worker", "--root", root, "--delay=500ms"]
+    with controller(root, command=cmd, flags=("--work-timeout=100ms", "--max-attempts=1"),
+                    max_workers=1, idle="200ms") as client:
+        for name in ("timeout", "following"):
+            client.submit(name, "inputs/data")
+            client.finished(name, state="failed", attempts=1)
+            client.pool(0, 0)
+        assert client.job("timeout")["worker"] != client.job("following")["worker"]
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("run without Python -O so all assertions execute")
@@ -149,3 +211,8 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory() as directory:
                 exercise(Path(directory), scenario)
             print(f"custom engine {scenario} passed")
+
+        for case in (startup_canceled, manual_recovery, automatic_recovery):
+            with tempfile.TemporaryDirectory() as directory:
+                case(Path(directory))
+            print(case.__name__, "passed")

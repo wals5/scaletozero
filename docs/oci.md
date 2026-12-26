@@ -2,6 +2,28 @@
 
 Use a local Linux amd64 Docker image to bring an interpreter, shared libraries and application files into the [VM guest](vm.md). Docker is needed only on the build host. Each VM boots the project's Linux kernel and starts `compute_ctl`. You supply the engine command.
 
+## Serve HTTP from a local image
+
+Install Docker and the [guest build dependencies](vm.md#build-the-guest). From the repository root, build the [query service](../examples/query.py) and launch the [VM service example](../examples/service-vm.yaml).
+
+```bash
+make build vm-kernel
+docker build --platform=linux/amd64 -t stz-query:dev -f - examples <<'DOCKERFILE'
+FROM python:3.13-slim
+COPY query.py /app/query.py
+DOCKERFILE
+bin/stz up -f examples/service-vm.yaml
+curl -fsS http://localhost:8080/query
+bin/stz wait --zero --timeout 60s
+bin/stz status
+curl -fsS http://localhost:8080/query
+bin/stz down
+```
+
+Both queries return `42`. With `startup.mode: snapshot`, a compatible first worker supplies a ready, unassigned template. At zero workers, look for `Snapshot ready`. A later request can restore the template while this controller is running. Review the [snapshot constraints](vm.md#snapshot-restore) before using your own application.
+
+For local VMs, `engine.image` (flag `--vm-image`) packages a local Linux amd64 image into a temporary initramfs once per controller startup. This path requires Docker and the source tree on the controller. Running `stz doctor` builds and discards a separate temporary artifact. For repeated starts or a host without Docker, use the explicit build below and set `runtime.initrd` instead. The two settings are mutually exclusive. For remote nodes, install the same prebuilt artifacts on every node.
+
 ## Build a Python worker
 
 From the repository root, install the [VM build dependencies](vm.md#build-the-guest) and Docker. This example needs the Python base image locally or access to pull it.
@@ -48,4 +70,4 @@ The command adapter runs a fresh process for each task, pipes the input object t
 - Files, directories, symbolic links and regular file hard links are supported. Images with declared Docker volumes, unsupported special files, paths beyond Linux filename limits or individual files of 4 GiB or more cannot be packed. Bind mounts, devices and Docker network configuration are absent.
 - Use small images. Budget guest RAM for unpacking, the filesystem, the engine and concurrent command outputs staged in temporary files. `/tmp` is writable. All guest writes disappear on removal. Inspect kernel and guest console logs for memory pressure or missing command dependencies.
 
-Run `make oci-test` on an x86-64 Linux host with Docker, `/usr/bin/python3` and `ldd`. It builds a scratch image from the local interpreter and libraries, verifies a Python transformation through a loopback S3 fixture, waits for zero workers, then repeats on a snapshot restore. The image build needs no registry access.
+Run `make oci-test` on an x86-64 Linux host with Docker, `/usr/bin/python3` and `ldd`. It builds a scratch image from the local interpreter and libraries. It checks the SQLite service across two wakes, then verifies Python transformations through a loopback S3 fixture before and after a snapshot restore. The image build needs no registry access.

@@ -1,0 +1,86 @@
+# Standalone HTTP pool in the scaletozero namespace. See internal/kuberuntime/README.md.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: service-controller, namespace: scaletozero}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: manage-service-workers, namespace: scaletozero}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: manage-service-workers, namespace: scaletozero}
+subjects:
+  - {kind: ServiceAccount, name: service-controller, namespace: scaletozero}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: manage-service-workers
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: stz-query, namespace: scaletozero}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: stz-query-controller}
+  template:
+    metadata:
+      labels: {app: stz-query-controller}
+    spec:
+      serviceAccountName: service-controller
+      containers:
+        - name: controller
+          image: scaletozero:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/scaletozero"]
+          args:
+            - --runtime=kubernetes
+            - --namespace=scaletozero
+            - --pool=query
+            - --name=query
+            - --adapter=service
+            - --listen=:7070
+            - --endpoint=:8080
+            - --image=stz-query:dev
+            - --wrapper-image=scaletozero:dev
+            - --ready-path=/health
+            - --interval=500ms
+            - --idle-timeout=5s
+            - --max-workers=2
+            - --
+            - python3
+            - -S
+            - /app/query.py
+            - "{port}"
+          env:
+            - name: STZ_API_TOKEN
+              valueFrom:
+                secretKeyRef: {name: stz-api, key: token}
+            - name: STZ_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: stz-worker, key: token}
+          ports:
+            - {name: api, containerPort: 7070}
+            - {name: app, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /healthz, port: api}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: stz-query, namespace: scaletozero}
+spec:
+  # Only the persistent controller has this label. Forwarding directly to
+  # worker Pods would leave no endpoint at zero.
+  selector: {app: stz-query-controller}
+  ports:
+    - {name: http, port: 8080, targetPort: app}

@@ -31,6 +31,7 @@ e2e: build
 	python3 tests/engine_e2e.py
 	python3 tests/command_e2e.py
 	python3 tests/cli_e2e.py
+	python3 -B tests/service_e2e.py
 	python3 -B tests/oci_pack.py
 
 image: build
@@ -72,3 +73,7 @@ oci-test: image vm-kernel
 	python3 -B tests/oci_pack.py
 	IMAGE="$(IMAGE)" python3 -B tests/oci_container.py
 	python3 -B tests/oci_vm.py
+
+.PHONY: analytics-test
+analytics-test: build
+	python3 -B tests/analytics_e2e.py

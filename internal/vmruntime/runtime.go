@@ -33,6 +33,7 @@ type Config struct {
 	Hosts       map[string]node.Host
 	Initial     string
 	Fallbacks   []string
+	Placement   string // ordered (default), capacity, or balance
 	QEMU        string
 	Token       string
 	Args, Env   []string
@@ -45,14 +46,15 @@ type Config struct {
 }
 
 type Runtime struct {
-	config    Config
-	worker    *workerclient.Client
-	lifecycle sync.Mutex // serialize process creation and reaping outside the inventory lock
-	mu        sync.Mutex
-	vms       map[string]*machine
-	closed    bool
-	template  *template
-	changes   chan struct{}
+	config      Config
+	worker      *workerclient.Client
+	lifecycle   sync.Mutex // serialize process creation and reaping outside the inventory lock
+	mu          sync.Mutex
+	vms         map[string]*machine
+	closed      bool
+	template    *template
+	changes     chan struct{}
+	stopBalance func()
 }
 
 var _ runtime.Runtime = (*Runtime)(nil)
@@ -94,6 +96,9 @@ func New(cfg Config) (*Runtime, error) {
 		}
 		hosts[name] = true
 	}
+	if err := cfg.validatePlacement(); err != nil {
+		return nil, err
+	}
 	if cfg.CPUs < 1 || cfg.CPUs > node.MaxCPUs || cfg.MemoryMiB < node.MinMemoryMiB || cfg.MemoryMiB > node.MaxMemoryMiB {
 		return nil, errors.New("VM ceiling must be 1..64 CPUs, 256..1048576 MiB")
 	}
@@ -123,6 +128,9 @@ func New(cfg Config) (*Runtime, error) {
 			return nil, err
 		}
 		r.template = &template{image: image}
+	}
+	if cfg.Placement == "balance" {
+		r.startBalance()
 	}
 	return r, nil
 }
@@ -167,7 +175,7 @@ func (r *Runtime) Create(parent context.Context, id string) (runtime.Instance, e
 			r.mu.Lock()
 			// A rejected or timed-out template launch can still succeed
 			// with a cold boot. Only a caller cancellation is inconclusive.
-			if parent.Err() == nil {
+			if parent.Err() == nil && !errors.Is(err, node.ErrCapacity) {
 				r.template.disabled = true
 				r.template.failure = err.Error()
 				slog.Warn("template placement failed, switching to cold boot", "startup", startup, "error", err)
@@ -196,7 +204,10 @@ func (r *Runtime) Create(parent context.Context, id string) (runtime.Instance, e
 // creation deadline for each remaining node so one stalled launch cannot
 // consume the whole budget. A successful NIC commit ends placement.
 func (cfg Config) place(ctx context.Context, spec node.Spec, gw *network.Gateway) (string, node.Machine, error) {
-	hosts := append([]string{cfg.Initial}, cfg.Fallbacks...)
+	hosts, err := cfg.candidates(ctx)
+	if err != nil {
+		return "", nil, err
+	}
 	deadline, _ := ctx.Deadline()
 	var failures error
 	for index, name := range hosts {
@@ -242,7 +253,7 @@ func (m *machine) current() runtime.Instance {
 	i.Retire = m.restoreFailures >= maxRestoreFailures
 	i.Reduced = m.reduced
 	i.Standby = m.standby || m.operation == "reclaim" || m.operation == "restore"
-	i.Maintenance = m.operation == "boot" || m.operation == "prepare" || m.operation == "migrate" || m.operation == "resize" || m.operation == "adjust"
+	i.Maintenance = m.operation == "boot" || m.operation == "prepare" || m.operation == "withdraw" || m.operation == "migrate" || m.operation == "resize" || m.operation == "adjust"
 	select {
 	case <-m.gw.Done():
 		i.Exited = true
@@ -371,6 +382,31 @@ func (r *Runtime) end(m *machine) {
 	}
 }
 
+// CancelPending fences a failed boot even if Linux never brought up the
+// supervisor. Without extra port forwards the only route to work is a
+// dispatch guard. A single previous guard permanently rules out withdrawal.
+func (r *Runtime) CancelPending(ctx context.Context, i runtime.Instance) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	m := r.vms[i.ID]
+	if m == nil || m.dispatchVersion != 0 || len(r.config.Ports) != 0 {
+		r.mu.Unlock()
+		return ErrConflict
+	}
+	m, err := r.beginLocked(i.ID, i.UID, "withdraw")
+	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	defer r.end(m)
+	// Drop the worker link. The normal terminal cleanup still holds the UID
+	// and the node reservation until Delete has reaped the machine.
+	m.gw.Close()
+	return nil
+}
+
 func (r *Runtime) Delete(ctx context.Context, i runtime.Instance) error {
 	r.lifecycle.Lock()
 	defer r.lifecycle.Unlock()
@@ -413,6 +449,9 @@ func (r *Runtime) Close() error {
 		}
 	}
 	r.mu.Unlock()
+	if r.stopBalance != nil {
+		r.stopBalance()
+	}
 	var err error
 	for _, m := range all {
 		m.stopPressure()

@@ -50,6 +50,14 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "worker identity mismatch", http.StatusConflict)
 		return
 	}
+	if r.URL.Path == "/memory-pressure" && r.Method == http.MethodGet {
+		if a.template != nil && a.id == a.template.id {
+			http.Error(w, "template not activated", http.StatusConflict)
+			return
+		}
+		a.memoryAlert(w, r)
+		return
+	}
 	if r.URL.Path != "/resources" {
 		http.NotFound(w, r)
 		return

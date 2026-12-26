@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +37,7 @@ func (c *Controller) capacityStatus(view *Snapshot, waiting bool) {
 	for _, w := range c.workers {
 		if w.status.Phase != "" && w.status.Active == nil {
 			view.UnknownActivity++
+			view.UnknownWorkers = append(view.UnknownWorkers, w.instance.ID)
 		}
 		switch {
 		case w.draining:
@@ -65,6 +67,8 @@ func (c *Controller) capacityStatus(view *Snapshot, waiting bool) {
 			restoring = true
 		}
 	}
+	slices.Sort(view.UnknownWorkers)
+	c.zeroStatus(view)
 	if !waiting {
 		return
 	}
@@ -89,5 +93,43 @@ func (c *Controller) capacityStatus(view *Snapshot, waiting bool) {
 		view.BlockedReason = "draining"
 	default:
 		view.BlockedReason = "no_free_slots"
+	}
+}
+
+// Report why a pool cannot reach zero even without pending demand. A deadline
+// is meaningful only if all retained workers have evidence of inactivity.
+func (c *Controller) zeroStatus(v *Snapshot) {
+	switch {
+	case v.UnknownActivity > 0:
+		v.ZeroBlockedReason = "activity_unknown"
+	case c.policy.WarmWorkers > 0:
+		v.ZeroBlockedReason = "warm_pool"
+	case v.Running > 0:
+		v.ZeroBlockedReason = "active"
+	case v.Queued > 0:
+		v.ZeroBlockedReason = "pending"
+	case v.Unreachable > 0:
+		v.ZeroBlockedReason = "unreachable"
+	case v.Unavailable > 0:
+		v.ZeroBlockedReason = "unavailable"
+	case v.Starting > 0:
+		v.ZeroBlockedReason = "starting"
+	case v.Maintenance > 0:
+		v.ZeroBlockedReason = "maintenance"
+	case v.Draining > 0:
+		v.ZeroBlockedReason = "draining"
+	case v.Workers > 0:
+		var last time.Time
+		for _, w := range c.workers {
+			if w.idleSince.IsZero() {
+				v.ZeroBlockedReason = "active"
+				return
+			}
+			if w.idleSince.After(last) {
+				last = w.idleSince
+			}
+		}
+		v.ZeroBlockedReason = "idle_timeout"
+		v.IdleDeadline = last.Add(c.policy.IdleTimeout)
 	}
 }

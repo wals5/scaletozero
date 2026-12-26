@@ -136,6 +136,9 @@ func (c config) virtualMachines() (*vmruntime.Runtime, error) {
 	if c.check && v.hosts != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if err := cfg.CheckPlacement(ctx); err != nil {
+			return nil, err
+		}
 		for name, host := range cfg.Hosts {
 			probe, ok := host.(interface{ Check(context.Context) error })
 			if !ok {
@@ -150,6 +153,7 @@ func (c config) virtualMachines() (*vmruntime.Runtime, error) {
 }
 
 type hostRegistry struct {
+	Placement string            `json:"placement,omitempty"`
 	Initial   string            `json:"initial"`
 	Fallbacks []string          `json:"fallbacks,omitempty"`
 	Nodes     map[string]string `json:"nodes"`
@@ -177,6 +181,7 @@ func loadNodes(path string, cfg *vmruntime.Config) error {
 		return filepath.Join(filepath.Dir(path), p)
 	}
 	cfg.Initial, cfg.Fallbacks = file.Initial, file.Fallbacks
+	cfg.Placement = file.Placement
 	for name, endpoint := range file.Nodes {
 		h, err := node.NewRemote(endpoint, resolve(file.CA), resolve(file.Cert), resolve(file.Key))
 		if err != nil {

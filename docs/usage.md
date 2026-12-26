@@ -2,6 +2,33 @@
 
 [Quick start](../README.md#quick-start) · [Command adapter](../internal/commandadapter/README.md) · [VM image build](oci.md) · [VM operations](vm.md) · [Kubernetes](../internal/kuberuntime/README.md)
 
+## HTTP services
+
+Run `make build` and add `$PWD/bin` to PATH. Start the [local example](../examples/compute.yaml) with `stz up -f examples/compute.yaml`. The CLI prints the application URL. Request `curl -fsS http://localhost:8080/query`, run `stz wait --zero --timeout 30s` and repeat the request. Use `stz down` to close both listeners.
+
+Set `engine.adapter: service` for an existing synchronous HTTP application. Run the engine in the foreground. The supervisor substitutes `{host}` and `{port}` in its arguments and exports `STZ_ENGINE_ADDR`. For a program with a fixed port, set `engine.port` to match. A fixed port limits a local pool to one worker. Pods and VMs each have their own network namespace. Keep application traffic on the built-in proxy. Direct VM port forwards bypass request accounting and are rejected for service pools.
+
+Choose one readiness check. All three check the worker inside its execution environment. The external protocol is always HTTP.
+
+| Setting under `engine.readiness` | Condition to begin forwarding |
+| --- | --- |
+| `http: {path: /health}` | A GET returns 200. The default path is `/ready`. |
+| `tcp: true` | A connection to the engine port succeeds. Use only if listening means the service can accept requests. |
+| `exec: ["/app/check", "{port}"]` | The engine accepts TCP connections and the check exits with code zero. The executable must be present in the worker. |
+
+The application listener defaults to `127.0.0.1:8080`. A request to any application path can wake a worker. Point uptime checks at `GET /healthz` on the management listener (default `127.0.0.1:7070`). Service pools have no durable queue or job database. A controller restart interrupts live requests.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `startup.timeout` | 1m | A stalled worker gets a bounded readiness window. The pool can retire a confirmed inactive launch, an unstarted Pod or a VM with no dispatch history and no direct port forwards. A missing activity report alone cannot authorize removal. |
+| `endpoint.maxPending` | 256 | Limit on requests waiting for a slot. Overflow returns 429. |
+| `endpoint.waitTimeout` | `startup.timeout` | Time allowed for admission, including a cold start. Expiry returns 504. Detected disconnects remove waiting requests. Streaming an unread body can delay detection. |
+| `endpoint.requestTimeout` | 30m | Time allowed for accepted work at the supervisor. A timeout before response headers returns 504. A failed stream may end early. |
+
+The proxy streams bodies and holds a slot through the response. Idle keep-alive connections do not reserve compute. A client can reuse its connection to the proxy during the listener's one-minute idle window even if the previous worker has exited. Once admitted, a request is never replayed. After a client disconnects, the supervisor keeps tracking the engine through completion or timeout. A failed upstream exchange or asynchronous 202 response causes the worker to retire after its other work finishes. The client gets 502 if the response has not started. CONNECT and protocol upgrades return 501 before admission.
+
+`stz status` reports the current block on scale-to-zero or an idle countdown. Use `stz status --json` for `endpoint`, `zero_blocked_reason`, `idle_deadline` and `unknown_workers` when applicable. `stz wait --zero` waits for confirmed removal and an empty pool. It reports an error if a warm reserve prevents zero. A wait timeout leaves the pool running.
+
 ## Start and discover a controller
 
 Use Linux and keep `stz`, `scaletozero` and `compute_ctl` in the same directory. Add that directory to PATH. From the repository root, the following commands run the [sample pool](../examples/local.yaml) and read its output using Python 3.9+.
@@ -40,6 +67,14 @@ The default configuration filename is `pool.yaml`. Paths in the configuration, i
 
 `stz jobs --limit 50 --after ID` pages in ID order. `stz logs ID` filters recent job transitions. `stz events` shows transitions across the pool, newest first. The database retains the last 2,048 transitions. Terminal job records are separate and remain available after the history rolls over. Full process logs are available through `stz logs` for managed local controllers. Plan rotation for the log file.
 
+## Recover unknown activity
+
+An HTTP **job** engine can outlive a lost reply. Configure `engine.drainPath` so the supervisor can fence new work and check for completion. The included object worker also advertises `X-Stz-Drain: /drain` on its readiness response. The controller retries drain in the background. A custom engine without a hook may need manual confirmation after an ambiguous result.
+
+1. Run `stz status` and inspect the affected worker and logs. Verify on the engine that the previous work has finished. If you cannot confirm that, leave the worker fenced.
+2. Run `stz confirm-idle WORKER_ID --verified` with that worker's ID. The CLI sends `POST /v1/workers/{id}/confirm-idle`. This can only clear unknown activity for a draining HTTP job worker without a hook and with no active requests. It does not replay work or force a running worker to stop.
+3. Use `stz wait --zero --timeout 1m` to verify cleanup when the queue is empty.
+
 ## Engine revisions
 
 A single database belongs to one engine revision. The controller compares the configured revision **before recovering interrupted attempts**. A mismatch stops startup, including when every job has finished. Changing scheduling limits, the listen address or retry settings does not change the revision.
@@ -59,13 +94,14 @@ The configuration accepts a single YAML mapping. Unknown fields, repeated keys, 
 | --- | --- |
 | Top level | `name`, `listen`, `database`, `adoptLegacyDatabase`. The name is a display label. |
 | `runtime` | `type` is `local` (default), `vm` or `kubernetes`. |
-| `engine` | `adapter` is `http` (default) or `command`. `command` supplies the argument vector. `revision` identifies additional dependencies. `files` lists required local files. Only HTTP uses `readyPath`, `workPath`, `drainPath`. |
+| `engine` | `adapter` is `http` (default HTTP jobs), `command` or `service`. `command` supplies the argument vector. `revision` identifies additional dependencies. `files` lists required local files. HTTP jobs use `readyPath`, `workPath`, `drainPath`. For services see [readiness settings](#http-services). |
+| `endpoint` | HTTP services only. Set `listen`, `protocol: http`, `maxPending`, `waitTimeout`, `requestTimeout`. |
 | `storage` | Local commands use `type: local` and `root`. S3 uses `type: s3`, optional `endpoint`, `bucket`, `region` and the environment described in the [S3 guide](../README.md#s3-and-kubernetes). |
 | `jobs` | `maxAttempts`, `timeout` per attempt. |
-| `scaling` | `maxWorkers`, `slots` per worker, `interval`, `idleTimeout`. Use Go durations such as `500ms`, `15s`, `2m`. |
+| `scaling` | `maxWorkers`, `concurrency` (alias of `slots` per worker), `interval`, `idleTimeout`. The only supported explicit `minWorkers` is 0. Use Go durations such as `500ms`, `15s`, `2m`. |
 | VM runtime | `runtime.qemu` selects the binary. `runtime.ports` and `engine.env` list ports and environment variable names respectively. Local hosts use `runtime.kernel`, `runtime.initrd` and `runtime.accel`. Remote hosts use `runtime.hosts` instead. |
-| VM resources | `resources.cpu.max` as an integer and `resources.memory.max` in whole MiB, e.g. `1Gi`. Minima require `scaling.vertical.enabled: true`. Use `resources.cpu.min`, `resources.memory.min`, `scaling.vertical.interval`, `cooldown` and `downAfter`. |
-| VM startup | `startup.snapshotDir` must exist. `startup.warmPool` defaults to zero. Positive values preclude scale-to-zero and conflict with `scaling.standby.after`. Optional standby uses `scaling.standby.cpu` and `scaling.standby.memory`. |
+| VM resources | `resources.cpu.max` as an integer and `resources.memory.max` in whole MiB, e.g. `1Gi`. Minima require vertical sizing. For VM services, specifying a minimum enables it by default. Use `resources.cpu.min`, `resources.memory.min`, `scaling.vertical.interval`, `cooldown` and `downAfter`. |
+| VM startup | `startup.mode: snapshot` uses an existing `startup.snapshotDir` (defaults to the configuration directory). Explicit `cold` excludes a snapshot directory. Both modes require a VM. `startup.warmPool` defaults to zero. Positive values preclude scale-to-zero and conflict with `scaling.standby.after`. Optional standby uses `scaling.standby.cpu` and `scaling.standby.memory`. |
 | Kubernetes | `runtime.namespace`, `runtime.pool`, `runtime.tokenSecret`, optional `runtime.wrapperImage`, `engine.image`, `engine.secret`, `resources.cpu.request`, `resources.memory.request`. Commands require the engine Secret with S3 settings. Use in-cluster configuration. |
 
-See [local YAML](../examples/local.yaml), [VM YAML](../examples/vm.yaml) and the [image build](oci.md). Keep the image build outside pool startup. It runs once per guest artifact and requires Docker only on the build host.
+See [local YAML](../examples/local.yaml), [VM YAML](../examples/vm.yaml) and the [image build](oci.md). Use a prebuilt `runtime.initrd` or let a local VM controller package `engine.image` at startup.

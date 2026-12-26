@@ -1,8 +1,8 @@
 # Testing ScaleToZero
 
-[Architecture](../README.md#design) · [VM migration](vm.md) · [Kubernetes deployment](../internal/kuberuntime/README.md) · [Proposed Spark integration](engines/spark.md)
+[Architecture](../README.md#design) · [VM migration](vm.md) · [Kubernetes deployment](../internal/kuberuntime/README.md) · [DuckDB and Spark examples](engines/analytics.md)
 
-**Start with `make check` on Linux.** It runs vet, Go tests with the race detector and five real-process suites and offline image packaging tests. The Kubernetes API, Docker and kind targets are independent so a missing cluster cannot silently turn a cluster check into a pass.
+**Start with `make check` on Linux.** It runs vet, Go tests with the race detector and six real-process suites, plus offline image packaging tests. The SQLite example needs the Python standard library with sqlite3 support. The Kubernetes API, Docker and kind targets are independent so a missing cluster cannot silently turn a cluster check into a pass.
 
 ## Test commands
 
@@ -12,12 +12,13 @@
 | `make race` | Go, cgo and a C compiler | Shared-state safety for concurrent submissions, admissions, completions, drain and teardown |
 | `make coverage` | Go | Cross-package statement coverage in `coverage.out`, including packages exercised by command tests |
 | `make e2e` | Go, Python 3.9+, Linux procfs and file leases in the temporary directory or `/dev/shm` | Process cleanup, controller crashes, storage faults, multi-slot dispatch, custom engines, drain and scale-to-zero |
+| `make analytics-test` | [Python dependencies and Java 17 or 21](engines/analytics.md) | Real DuckDB and local Spark queries over a loopback S3 fixture, changed objects across wakes, error recovery and process cleanup |
 | `make integration` | Kubernetes 1.31 [envtest](https://book.kubebuilder.io/reference/envtest) binaries in `KUBEBUILDER_ASSETS` | Actual API server validation, conflicting resource versions, stable worker identity, unschedulable Pods, replacement after failure, eviction and UID-fenced deletion |
 | `make smoke` | Docker, curl, GNU timeout and a CA bundle | A read-only, non-root container with the supervisor as PID 1 exits through both API drain and SIGTERM |
 | `make vm-test` | x86-64 Linux, kernel build tools, QEMU with libslirp and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, scale-to-zero, template capture and restore, warm capacity, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
-| `make oci-test` | VM tools, Docker, system Python 3 and ldd | Build an offline amd64 image, export it, verify Python and S3 on a template boot and a second wake after zero |
+| `make oci-test` | VM tools, Docker, system Python 3 and ldd | Build an offline amd64 image, export it, verify Python and S3 jobs plus a live HTTP service across two wakes |
 | `make vm-bench` | Same VM tools as above | Five cold boots and five snapshot restores from zero, plus a separate warm-pool run |
-| `make kind` | Go, Docker, kind 0.27, kubectl 1.31, jq, GNU timeout, OpenSSL and curl with AWS SigV4 | A control plane, two workers, scheduler, kubelet, PVC recovery, Pod eviction and MinIO |
+| `make kind` | Go, Docker, Python 3, ldd, kind 0.27, kubectl 1.31, jq, GNU timeout, OpenSSL and curl with AWS SigV4 | A control plane, two workers, scheduler, kubelet, PVC recovery, Pod eviction, MinIO and two HTTP service wakes |
 
 The [Linux CI workflow](../.github/workflows/test.yml) shows how to download and verify envtest. It runs the local, API server and container checks. The [kind workflow](../.github/workflows/kind.yml) runs the cluster lifecycle separately. The default Docker build expects the system trust bundle at `/etc/ssl/certs/ca-certificates.crt`. Override `CA_BUNDLE` if needed.
 
@@ -33,6 +34,9 @@ go tool cover -func=coverage.out | tail -1
 
 ## User workflows
 
+- [HTTP services](../tests/service_e2e.py) run ordinary HTTP programs through the application listener. Keep a single client TCP socket through two SQLite queries and confirm that both the supervisor and the engine change between them. Check simultaneous arrivals, queue limits, disconnects before and after admission, readiness probe cleanup, execution timeouts, failed requests and repeated wake from zero. [Engine recovery](../tests/engine_e2e.py) also checks canceled startup and both automatic and operator-confirmed drain.
+- [Analytics](../tests/analytics_e2e.py) starts each [example engine](engines/analytics.md) against a local S3-compatible test endpoint. Change the source CSV after the first scale-to-zero and verify that the next query sees the new data.
+- [VM services](../cmd/scaletozero/service_vm_test.go) keep a streaming query open across resizing and a live move, drain to zero and query the same endpoint after snapshot restore. Separate tests check [capacity and automatic relocation](../internal/vmruntime/balance_live_test.go) and [early memory recovery](../internal/vmruntime/alert_live_test.go).
 - [CLI lifecycle](../tests/cli_e2e.py) starts in a new directory. Run the demo, check a nested YAML file, reject missing artifacts and invalid runtime flags, start a managed or foreground pool on an ephemeral port, inspect its address and verify cancellation, pagination, event history, wait timeouts, retries, shutdown and restart.
 - [Command lifecycle](../tests/command_e2e.py) verifies byte streams, literal arguments, per-attempt context, concurrent work, timeout cleanup and publication after successful exit only. Switch the engine or edit a script with unfinished tasks and require rejection before recovery. Restore the original code and finish the jobs.
 - [Database regression tests](../internal/jobs/management_test.go) race cancellation with claim, exercise holes in the FIFO and validate revision adoption with old queue files. [Pool diagnostics](../internal/pool/diagnostics_test.go) cover launch retry deadlines, stale observations and unavailable workers.
@@ -65,11 +69,15 @@ Additional scenarios kill a running engine and require a second attempt on a rep
 | Arrival during drain | Signal the supervisor while its engine is waiting for an upload response. Even with a spare slot the next task waits for the old processes to exit. |
 | Custom readiness and authentication | Fail two readiness probes without spending an attempt. Reject missing API credentials and keep controller credentials and private headers out of the engine. |
 | HTTP 202 or execution timeout | Keep private work active. Refuse both a busy and an unfenced drain reply. Confirm the hook again on termination. Only the replacement attempt can publish a result. |
+| Single request canceled before readiness | Retire a worker that never became ready and verify that no process remains. |
+| Lost reply from a job engine without a drain hook | Keep unknown activity fenced. Reject an unverified recovery, confirm a completed job explicitly and release the worker. |
+| Built-in job engine timeout | Discover the drain hook on readiness and recover without operator intervention. |
 
 ## What each boundary protects
 
 - [Scaling](../internal/scaling/policy_test.go) and [pool tests](../internal/pool/controller_test.go) advance observation times explicitly. They cover lost samples, a full pool, slow startup, an ambiguous create, a failed drain, arrivals during drain, delayed removal, lost workers and leases that protect result commits.
 - [Event tests](../internal/pool/run_test.go) use long regular intervals to distinguish notifications from polling. They cover bursts, retries, recovered jobs, free slots, runtime changes and timer backoff. [Warm reserve tests](../internal/pool/warm_test.go) check startup with an empty queue, replenishment, scale-in and replacement of lost workers.
+- [Endpoint tests](../internal/endpoint/manager_test.go) race cancellation against assignment and check FIFO limits. [Dispatch tests](../internal/pool/service_test.go) hold a drain hook open and withdraw all callers during the first launch in a burst. [Proxy tests](../internal/proxy/http_test.go) check failed admission, upgrades and an unresponsive upstream. [Service tests](../internal/supervisor/service_test.go) stream requests through both HTTP hops.
 - [Queue tests](../internal/jobs/store_test.go) reopen bbolt with unresolved claims, reject stale completions, preserve FIFO ordering and enforce retry limits.
 - [Supervisor tests](../internal/supervisor/http_test.go) exercise authenticated requests, readiness, admission gates and unknown activity. [CLI tests](../cmd/compute_ctl/main_test.go) run real child processes and verify signals and exit behavior.
 - [S3 protocol tests](../internal/objectworker/s3_test.go) use local HTTP fixtures to check signed requests, conditional writes and streaming under backpressure. The kind suite checks the stored bytes against MinIO.
@@ -94,24 +102,26 @@ STZ_TEST_ACCEL=kvm make vm-bench  # requires a compatible host with /dev/kvm
 
 ### Observed results
 
-On one shared Linux host with an AMD EPYC 9V74 and a four-core CPU quota, we ran QEMU 10.0.13 with TCG software emulation, Linux 6.12.60 in the guest and Go 1.24.3. Both groups used the same local VM runtime, initramfs, `compute_ctl` and `object-worker`. Each guest had 2 vCPUs and 512 MiB RAM. We allowed one worker, one slot, a 1 s reconciliation interval and a 1.5 s idle timeout. Standby, active resizing and the warm reserve were off. We ran the cold group first and the snapshot group second, allowing normal host page caching.
+On one shared Linux host with an AMD EPYC 9V74 and a four-core CPU quota, we ran QEMU 10.0.13 with single-threaded TCG software emulation, Linux 6.12.60 in the guest and Go 1.24.3. Both groups used the same local VM runtime, initramfs, `compute_ctl` and `object-worker`. Each guest had 2 vCPUs and 512 MiB RAM. We allowed one worker, one slot, a 1 s reconciliation interval and a 1.5 s idle timeout. Standby, active resizing and the warm reserve were off. We ran the cold group first and the snapshot group second, allowing normal host page caching.
 
-**Times in milliseconds.** The snapshot reduced median submission-to-read time by 67.2% in this run. Results depend on host load, acceleration, engine initialization, memory contents and storage throughput. These small samples do not predict KVM or multi-host latency.
+**Times in milliseconds.** The snapshot reduced median submission-to-read time by 80.6% in this run. Results depend on host load, acceleration, engine initialization, memory contents and storage throughput. These small samples do not predict KVM or multi-host latency.
 
 | Trial | Cold GET | Snapshot GET | Cold success | Snapshot success |
 | --- | ---: | ---: | ---: | ---: |
-| 1 | 4353.78 | 757.04 | 4710.20 | 812.17 |
-| 2 | 3320.64 | 993.79 | 3414.02 | 1081.88 |
-| 3 | 3414.97 | 1658.19 | 3485.17 | 1759.20 |
-| 4 | 3454.56 | 1181.46 | 3515.63 | 1253.08 |
-| 5 | 4029.87 | 1133.64 | 4085.13 | 1195.67 |
-| **Median** | 3454.56 | 1133.64 | 3515.63 | 1195.67 |
+| 1 | 8452.84 | 1655.90 | 8832.48 | 1738.13 |
+| 2 | 10736.01 | 1951.69 | 11393.55 | 2192.62 |
+| 3 | 10487.99 | 1833.08 | 10619.06 | 2208.85 |
+| 4 | 10077.61 | 2043.98 | 10251.09 | 2159.56 |
+| 5 | 7274.32 | 2077.36 | 7432.30 | 2185.14 |
+| **Median** | 10077.61 | 1951.69 | 10251.09 | 2185.14 |
 
-**First use.** The excluded cold setup job took 9657.66 ms to first GET and 9761.12 ms to success. The first snapshot-enabled job built a 63,123,638-byte template and took 3795.59 ms to first GET and 3846.66 ms to success. Both setup jobs include host startup effects. The two single observations cannot isolate the cost of capturing a template. The template lives until controller shutdown or a template failure.
+**First use.** The excluded cold setup job took 10565.74 ms to first GET and 11133.86 ms to success. The first snapshot-enabled job built a 67,767,476-byte template and took 11424.68 ms to first GET and 11684.04 ms to success. Both setup jobs include host startup effects. The two single observations cannot isolate the cost of capturing a template. The template lives until controller shutdown or a template failure.
 
-**Warm reserve.** With one VM already ready, a separate submission reached its first GET in 106.01 ms (one sample). This keeps idle compute allocated. The test sets the periodic interval to one minute, blocks the first read, verifies replacement capacity within the two-worker limit, then releases the job and checks that the pool returns to one VM and closes the surplus forward.
+**Warm reserve.** With one VM already ready, a separate submission reached its first GET in 313.56 ms (one sample). This keeps idle compute allocated. The test sets the periodic interval to one minute, blocks the first read, verifies replacement capacity within the two-worker limit, then releases the job and checks that the pool returns to one VM and closes the surplus forward.
 
 ## VM lifecycle
+
+[Capacity tests](../internal/vmruntime/balance_live_test.go) verify that a stale UID or an earlier dispatch prevents withdrawal, and that a never-used VM releases both its gateway and node reservation. [Lease tests](../internal/vmruntime/lease_test.go) also reject withdrawal of VMs with extra port forwards.
 
 The [active resizing tests](../cmd/scaletozero/pressure_test.go) run with one allowed attempt. The [test engine](../tests/pressureengine) touches real memory and runs CPU loops under the guest kernel. Its load commands go directly to the engine. The controller sees only the usual worker and guest metrics. `make vm-test` builds a separate `bin/vm/pressure.cpio.gz` for this fixture and runs VM packages sequentially to limit competition for host CPUs.
 
@@ -149,6 +159,7 @@ The default TCG run covers two node processes on one machine. Use the [external 
 3. Evict a worker partway through a PUT. Require a new UID, attempt and node, followed by a complete result.
 4. Deny one PUT and verify the replacement attempt by downloading its object from MinIO.
 5. Fence a worker while its successful PUT awaits acknowledgement. Restart the controller on its PVC. Confirm the prior result survives and a new attempt publishes before the old response is released. Recheck the result and require an empty worker inventory.
+6. Deploy the [SQLite service](../deploy/service.yaml) using an offline application image. Check GET and POST responses across two wake cycles, distinct Pod UIDs, successful wrapper installation and an empty worker inventory after each cycle.
 
 The runner collects logs and events on failure and deletes its disposable cluster on exit. [Rootless kind](https://kind.sigs.k8s.io/docs/user/rootless/) requires cgroup v2 with delegated controllers. The scheduler, kubelet, Pod network and MinIO assertions require a successful `make kind` run on a compatible Linux host.
 

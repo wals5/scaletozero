@@ -7,16 +7,20 @@ import (
 )
 
 type Policy struct {
-	MaxWorkers   int
-	Slots        int
-	IdleTimeout  time.Duration
-	StandbyAfter time.Duration
-	WarmWorkers  int
+	MaxWorkers     int
+	Slots          int
+	IdleTimeout    time.Duration
+	StartupTimeout time.Duration
+	StandbyAfter   time.Duration
+	WarmWorkers    int
 }
 
 func (p Policy) Validate() error {
 	if p.MaxWorkers < 1 || p.MaxWorkers > 1000 || p.Slots < 1 || p.Slots > 1024 || p.IdleTimeout <= 0 {
 		return errors.New("need 1..1000 workers, 1..1024 slots and a positive idle timeout")
+	}
+	if p.StartupTimeout < 0 {
+		return errors.New("startup timeout must not be negative")
 	}
 	if p.StandbyAfter < 0 || p.StandbyAfter >= p.IdleTimeout {
 		return errors.New("standby interval must be zero or shorter than the idle timeout")

@@ -3,7 +3,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 cd "$(dirname "$0")/.."
-for tool in docker go kind kubectl curl jq openssl timeout; do
+for tool in docker go kind kubectl curl jq openssl timeout python3 ldd; do
   command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 docker image inspect scaletozero:dev >/dev/null
@@ -23,6 +23,7 @@ cleanup() {
     kube get nodes,pods,pvc -o wide
     kube get events --sort-by=.metadata.creationTimestamp
     kube logs deployment/scaletozero --tail=80
+    kube logs deployment/stz-query --tail=80
     kube logs -l "$selector" --tail=30
     kube logs minio -c gate --tail=30
     for log in "$tmp"/*.log; do tail -20 "$log"; done
@@ -30,6 +31,7 @@ cleanup() {
   for pid in "${forwards[@]}"; do kill "$pid" 2>/dev/null; done
   timeout 120 kind delete cluster --name "$name" || rc=1
   docker image rm "stz-gate:$name" >/dev/null
+  docker image rm "stz-query:$name" >/dev/null 2>&1
   rm -rf -- "$tmp"
   exit "$rc"
 }
@@ -295,3 +297,39 @@ workers 0 >/dev/null
 submit restart 200
 api "$base/jobs/restart" | jq -e --argjson published "$published" '. == $published'
 workers 0 >/dev/null
+
+echo 'Wake a wrapped HTTP service twice through the same endpoint'
+# Build the same offline Python fixture used by the Docker and VM suites.
+PYTHONPATH=tests python3 -B - "$tmp" "$name" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+from oci_vm import python_image
+
+with python_image(Path(sys.argv[1])) as ref:
+    subprocess.run(["docker", "tag", ref, "stz-query:" + sys.argv[2]], check=True)
+PY
+kind load docker-image "stz-query:$name" --name "$name"
+sed "s/stz-query:dev/stz-query:$name/" deploy/service.yaml | kube apply -f -
+kube rollout status deployment/stz-query --timeout=120s
+selector='app.kubernetes.io/managed-by=scaletozero,scaletozero.io/pool=query'
+forward deployment/stz-query 7070
+base=$endpoint/v1
+forward service/stz-query 8080
+query=$endpoint/query
+
+workers 0 >/dev/null
+previous=''
+for wake in 1 2; do
+  [[ $(curl -fsS --max-time 75 "$query") == 42 ]]
+  [[ $(curl -fsS --max-time 15 -d '[3,5]' "$query") == 8 ]]
+  current=$(workers 1)
+  uid=$(jq -er '.[0].uid' <<<"$current")
+  [[ $uid != "$previous" ]]
+  previous=$uid
+  kube get pod "$(jq -r '.[0].name' <<<"$current")" -o json | jq -e '
+    .status.initContainerStatuses[0].state.terminated.exitCode == 0 and
+    .spec.containers[0].command == ["/stz/compute_ctl"]'
+  workers 0 >/dev/null
+  echo "HTTP wake $wake completed on $uid"
+done
