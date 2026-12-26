@@ -1,0 +1,175 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wals5/scaletozero/internal/protocol"
+)
+
+func TestResize(t *testing.T) {
+	var l load
+	t.Cleanup(func() { _ = l.apply(target{}) })
+	for _, goal := range []target{{CPU: 4, MemoryMiB: 3}, {CPU: 1, MemoryMiB: 1}, {CPU: 1, MemoryMiB: 2}, {}} {
+		if err := l.apply(goal); err != nil {
+			t.Fatal(err)
+		}
+		if l.workers != goal.CPU || len(l.blocks) != goal.MemoryMiB || (l.stop == nil) != (goal.CPU == 0) {
+			t.Fatalf("incorrect load for %+v", goal)
+		}
+		for _, block := range l.blocks {
+			for i := 0; i < len(block); i += os.Getpagesize() {
+				if block[i] != 1 {
+					t.Fatal("untouched page")
+				}
+			}
+		}
+	}
+	for _, bad := range []target{{CPU: -1}, {MemoryMiB: -1}, {CPU: 65}, {MemoryMiB: 4097}} {
+		if err := l.apply(bad); err == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+}
+
+func task() protocol.Task {
+	const attempt = "0123456789abcdef01234567"
+	return protocol.Task{ID: "load", Attempt: attempt, Input: "inputs/test", Output: protocol.OutputKey("load", attempt)}
+}
+
+func work(ctx context.Context, h http.Handler) *httptest.ResponseRecorder {
+	data, _ := json.Marshal(task())
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "POST", "/work", strings.NewReader(string(data))))
+	return w
+}
+
+func fixture(t *testing.T, handler http.HandlerFunc) http.Handler {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	h, err := newHandler(srv.URL, 5*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestApplyBeforeReporting(t *testing.T) {
+	var polls, writes atomic.Int32
+	steps := []struct {
+		cpu, memory int
+		reply       string
+	}{
+		{0, 0, `{"cpu":2,"memory_mib":3}`},
+		{2, 3, ""},
+		{2, 3, `{"cpu":0,"memory_mib":1}`},
+		{0, 1, `{"done":true}`},
+	}
+	want := task()
+	h := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /load":
+			i := int(polls.Add(1)) - 1
+			if i >= len(steps) {
+				w.WriteHeader(400)
+				return
+			}
+			step := steps[i]
+			q := r.URL.Query()
+			if q.Get("attempt") != want.Attempt || q.Get("cpu") != strconv.Itoa(step.cpu) || q.Get("memory_mib") != strconv.Itoa(step.memory) {
+				t.Errorf("poll %d: %v", i, q)
+			}
+			if step.reply == "" {
+				w.WriteHeader(503)
+				return
+			}
+			_, _ = io.WriteString(w, step.reply)
+		case "PUT /" + want.Output:
+			data, err := io.ReadAll(r.Body)
+			if writes.Add(1) != 1 || polls.Load() != int32(len(steps)) || r.Header.Get("If-None-Match") != "*" || err != nil || string(data) != want.Attempt+"\n" {
+				t.Errorf("unexpected output %q (%v)", data, err)
+			}
+			w.WriteHeader(201)
+		default:
+			t.Errorf("unexpected request %v", r.URL)
+			w.WriteHeader(400)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	w := work(ctx, h)
+	var got protocol.Result
+	if w.Code != 200 || writes.Load() != 1 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Output != want.Output || got.Bytes != 25 {
+		t.Fatalf("work returned %d: %s", w.Code, w.Body)
+	}
+}
+
+func TestCancelAndReadiness(t *testing.T) {
+	active := make(chan struct{})
+	h := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			t.Error("unexpected PUT")
+			w.WriteHeader(400)
+			return
+		}
+		if r.URL.Query().Get("cpu") == "0" {
+			_, _ = io.WriteString(w, `{"cpu":2,"memory_mib":1}`)
+			return
+		}
+		close(active)
+		<-r.Context().Done()
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan int, 1)
+	go func() { done <- work(ctx, h).Code }()
+	select {
+	case <-active:
+	case <-ctx.Done():
+		t.Fatal("load was never applied")
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/ready", nil))
+	if w.Code != 200 || work(ctx, h).Code != 409 {
+		t.Fatal("readiness or admission failed")
+	}
+	cancel()
+	select {
+	case status := <-done:
+		if status != 502 {
+			t.Fatal(status)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled work still running")
+	}
+}
+
+func TestRejectedOutputAndInvalidInputs(t *testing.T) {
+	for _, invalid := range []string{"", "file:///tmp", "http://user@localhost", "http://localhost/path"} {
+		if _, err := newHandler(invalid, time.Second); err == nil {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+	h := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			_, _ = io.WriteString(w, `{"done":true}`)
+			return
+		}
+		w.WriteHeader(412)
+	})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/work", strings.NewReader("{}")))
+	if w.Code != 400 || work(t.Context(), h).Code != 502 {
+		t.Fatal("expected invalid task and failed PUT")
+	}
+}

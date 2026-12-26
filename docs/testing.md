@@ -1,0 +1,106 @@
+# Testing ScaleToZero
+
+[Architecture](../README.md#design) · [VM migration](vm.md) · [Kubernetes deployment](../internal/kuberuntime/README.md) · [Proposed Spark integration](engines/spark.md)
+
+**Start with `make check` on Linux.** It runs vet, Go tests with the race detector and three real-process suites. The Kubernetes API, Docker and kind targets are independent so a missing cluster cannot silently turn a cluster check into a pass.
+
+## Test commands
+
+| Command | Dependencies | Evidence |
+| --- | --- | --- |
+| `make test` | Go 1.24+ | Policy, leases, API, supervisor, client, local processes, Pod construction and object operations |
+| `make race` | Go, cgo and a C compiler | Shared-state safety for concurrent submissions, admissions, completions, drain and teardown |
+| `make coverage` | Go | Cross-package statement coverage in `coverage.out`, including packages exercised by command tests |
+| `make e2e` | Go, Python 3.9+, Linux procfs and file leases in the temporary directory or `/dev/shm` | Process cleanup, controller crashes, storage faults, multi-slot dispatch, custom engines, drain and scale-to-zero |
+| `make integration` | Kubernetes 1.31 [envtest](https://book.kubebuilder.io/reference/envtest) binaries in `KUBEBUILDER_ASSETS` | Actual API server validation, conflicting resource versions, stable worker identity, unschedulable Pods, replacement after failure, eviction and UID-fenced deletion |
+| `make smoke` | Docker, curl, GNU timeout and a CA bundle | A read-only, non-root container with the supervisor as PID 1 exits through both API drain and SIGTERM |
+| `make vm-test` | x86-64 Linux, kernel build tools, QEMU with libslirp and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
+| `make kind` | Go, Docker, kind 0.27, kubectl 1.31, jq, GNU timeout, OpenSSL and curl with AWS SigV4 | A control plane, two workers, scheduler, kubelet, PVC recovery, Pod eviction and MinIO |
+
+The [Linux CI workflow](../.github/workflows/test.yml) shows how to download and verify envtest. It runs the local, API server and container checks. The [kind workflow](../.github/workflows/kind.yml) runs the cluster lifecycle separately. The default Docker build expects the system trust bundle at `/etc/ssl/certs/ca-certificates.crt`. Override `CA_BUNDLE` if needed.
+
+To measure Go coverage across both integration tags, build the guest and supply the path to the Kubernetes test binaries. The shell and Python suites exercise separate processes and are reported separately.
+
+```bash
+make vm vm-test-initrd
+export KUBEBUILDER_ASSETS="${KUBEBUILDER_ASSETS:-$HOME/.local/opt/scaletozero/envtest-1.31.0}"
+go test -p 1 -count=1 -race -tags='vmtest integration' -timeout=6m \
+  -coverpkg=./... -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out | tail -1
+```
+
+## The local lifecycle
+
+[The process test](../tests/local_e2e.py) starts the binaries in an isolated Linux session with a temporary job database and object directory. Only the controller decides when to start or stop workers. The test checks the controller snapshot and inspects the process table, including the wrapper and child separately.
+
+| Transition | Stimulus and assertion |
+| --- | --- |
+| 0 → 1 | Submit A eight times concurrently. Expect one 202 and seven 200 responses. Hold an exclusive lease on its input file until the engine reaches the read. |
+| 1 → 2 | Submit B while A is blocked. Each worker has one slot. Observe two supervisors and two engines. |
+| 2 → 1 | Verify B's output and wait past the idle deadline. B's processes disappear. A keeps its original worker and attempt despite negligible CPU use. |
+| 1 → 0 | Release A's input. Read the committed output and wait until both remaining processes disappear. |
+| 0 → 1 → 0 | Submit C and require new process identities, the expected bytes and full cleanup. |
+
+Additional scenarios kill a running engine and require a second attempt on a replacement, reject a missing object without retry, shut down with a live worker and confirm that a completed job survives controller restart.
+
+### Recovery and admission
+
+[Recovery tests](../tests/recovery_e2e.py) use an HTTP object store fixture to pause requests at storage boundaries. [Custom engine tests](../tests/engine_e2e.py) start a separate Python engine through the normal supervisor and override all three engine paths.
+
+| Scenario | Evidence |
+| --- | --- |
+| Controller killed after PUT, before acknowledgement | Reopen the same database with the old engine still alive. Serve queued work first, retry the interrupted job under a different key and reject a conflicting submission. The old completion cannot change the new claim. |
+| S3 failures | A transient 503 and a conditional write collision each cause a fresh upload. Preserve the existing object on 412. Three consecutive 503s produce a persistent failed job with no published output. |
+| Nine jobs and four total slots | Hold two tasks on each of two workers. Release one slot at a time and check FIFO assignment, worker limits and every output byte. |
+| Arrival during drain | Signal the supervisor while its engine is waiting for an upload response. Even with a spare slot the next task waits for the old processes to exit. |
+| Custom readiness and authentication | Fail two readiness probes without spending an attempt. Reject missing API credentials and keep controller credentials and private headers out of the engine. |
+| HTTP 202 or execution timeout | Keep private work active. Refuse both a busy and an unfenced drain reply. Confirm the hook again on termination. Only the replacement attempt can publish a result. |
+
+## What each boundary protects
+
+- [Scaling](../internal/scaling/policy_test.go) and [pool tests](../internal/pool/controller_test.go) advance observation times explicitly. They cover lost samples, a full pool, slow startup, an ambiguous create, a failed drain, arrivals during drain, delayed removal, lost workers and leases that protect result commits.
+- [Queue tests](../internal/jobs/store_test.go) reopen bbolt with unresolved claims, reject stale completions, preserve FIFO ordering and enforce retry limits.
+- [Supervisor tests](../internal/supervisor/http_test.go) exercise authenticated requests, readiness, admission gates and unknown activity. [CLI tests](../cmd/compute_ctl/main_test.go) run real child processes and verify signals and exit behavior.
+- [S3 protocol tests](../internal/objectworker/s3_test.go) use local HTTP fixtures to check signed requests, conditional writes and streaming under backpressure. The kind suite checks the stored bytes against MinIO.
+- [Fake Kubernetes client tests](../internal/kuberuntime/runtime_test.go) examine Pod configuration, isolation and ownership. [Envtest](../internal/kuberuntime/envtest_test.go) starts a real API server and etcd. The reconciler keeps three jobs queued behind two pending Pods. The test marks a Pod unschedulable, then failed, and submits a UID-conditional eviction for another Pod. The controller preserves the unrelated UID on each replacement. Envtest has no scheduler or kubelet, so it cannot demonstrate Pod execution.
+
+## VM lifecycle
+
+The [active resizing tests](../cmd/scaletozero/pressure_test.go) run with one allowed attempt. The [test engine](../tests/pressureengine) touches real memory and runs CPU loops under the guest kernel. Its load commands go directly to the engine. The controller sees only the usual worker and guest metrics. `make vm-test` builds a separate `bin/vm/pressure.cpio.gz` for this fixture and runs VM packages sequentially to limit competition for host CPUs.
+
+The [policy tests](../internal/scaling/pressure/policy_test.go) use explicit timestamps for exact thresholds, hotplug transients, counter resets, changed admissions, cooldowns, growth under pressure and reserve limits. [Reclaim tests](../internal/vmruntime/active_resize_test.go) inject faults between balloon steps and at the final check. They verify attempted restoration on lost measurements, late allocations, failed writes and cancellation, including a failed rollback. These tests inject OOM counters without requiring a destructive out-of-memory event.
+
+
+[The VM CI workflow](../.github/workflows/vm.yml) builds the guest and runs the race detector with the `vmtest` tag. The network tests verify frame boundaries, stale link fencing, aborted switches, router MAC continuity and release of every loopback listener. `go test -race -tags=vmtest -count=20 ./internal/vm/network` repeats those checks without needing a guest kernel.
+
+[The live migration test](../internal/vmruntime/live_test.go) reuses one raw TCP socket for all probes. It injects a failure during RAM transfer and then completes two moves. The object fixture requires a single GET and PUT and compares the full output. Each move logs the longest HTTP exchange. The test also verifies CPU and memory changes, busy reclaim refusal, resource persistence and drain. [The controller test](../cmd/scaletozero/vm_test.go) drives the job and VM APIs through two cold starts.
+
+| Fault or transition | Check |
+| --- | --- |
+| [Pressure during a job](../cmd/scaletozero/pressure_test.go) | Verify CPU 2 → 1 → 2 → 1, memory 512 → 480 → 448 MiB, migration, fast recovery to 512 MiB and a stable hold under memory load. Check the adjustment count, unchanged attempt, zero OOM kills, one result per task, standby and port cleanup. |
+| [Sampling gap and concurrent work](../cmd/scaletozero/pressure_test.go) | Hide QMP during an object read for longer than the reduction window. Verify no shrink, require a fresh window once sampling resumes and restore full capacity for the second slot with idle standby disabled. |
+| [Partial balloon failure](../internal/vmruntime/pressure_live_test.go) | Deliver the first 16 MiB reduction to QEMU and interrupt the second command. Verify restoration to 512 MiB, release of the admission lock and a successful later reduction to 480 MiB. Check both object streams for replay and corruption. |
+| [Migration via the public API](../cmd/scaletozero/remote_vm_test.go) | Hold one object read, leave a slot free and interrupt destination preparation. A new job waits without spending an attempt. Reject concurrent moves and resizes. Move the same worker successfully and finish the original job without repeating the read. |
+| [Standby and restoration](../cmd/scaletozero/remote_vm_test.go) | Measure 1 CPU and 384 MiB before and after migration, then 2 CPUs and 512 MiB on new work. Keep a GET in flight past the reclaim interval. Confirm scale-to-zero after release. |
+| [Unreachable monitor](../cmd/scaletozero/remote_vm_test.go) | Hide a disposable guest's QMP socket. Three failed restores drain that VM. A fresh worker succeeds even with a one-attempt limit. |
+| [Node loss](../cmd/scaletozero/remote_vm_test.go) | Stop A with a live claim. Launch a fresh worker on the configured fallback B. Verify two attempts, a new UID, the published key and closure of the old forward. |
+| [Migration cancellation and target loss](../internal/vmruntime/failure_test.go) | Cancel before copy and stop the target after copy, before the NIC switch. Interrupt the first source monitor connection during recovery. Check concurrent commands, stale IDs, the original source TCP session, process exit, ports and private directories. |
+| [Loss of one node lease](../internal/vmruntime/lease_test.go) | Start two VMs on one daemon. Drop just one launch connection and verify the survivor keeps its UID, listeners, resources and original TCP session. |
+
+The default TCG run covers two node processes on one machine. Use the [external host procedure](vm.md#verify-the-exact-connection) to measure actual inter-host latency and KVM behavior. Test physical host or gateway failure as recovery scenarios, separate from planned live migration.
+
+## Cluster lifecycle
+
+[The kind runner](../tests/kind.sh) creates a unique cluster with a control plane and two worker nodes. It loads the worker and [test proxy](../tests/s3gate) images, creates temporary Secrets, starts MinIO and applies the [deployment](../deploy/kubernetes.yaml). The proxy pauses individual uploads before or after storage so each fault can be injected against the exact attempt. Control access uses a loopback port forward.
+
+1. Cordon both workers and submit the same job twice. Wait for an unschedulable Pod with zero attempts. Allow placement on one node and require the original UID.
+2. Place a second job on the other node. Release only that upload, verify the stored bytes and wait for the second worker to disappear while the first job stays active.
+3. Evict a worker partway through a PUT. Require a new UID, attempt and node, followed by a complete result.
+4. Deny one PUT and verify the replacement attempt by downloading its object from MinIO.
+5. Fence a worker while its successful PUT awaits acknowledgement. Restart the controller on its PVC. Confirm the prior result survives and a new attempt publishes before the old response is released. Recheck the result and require an empty worker inventory.
+
+The runner collects logs and events on failure and deletes its disposable cluster on exit. [Rootless kind](https://kind.sigs.k8s.io/docs/user/rootless/) requires cgroup v2 with delegated controllers. The scheduler, kubelet, Pod network and MinIO assertions require a successful `make kind` run on a compatible Linux host.
+
+## Deployment-specific checks
+
+Measure wake-to-ready and wake-to-first-result latency separately on the intended hosts. Measure the effect of CPU and memory changes on the actual engine. Compare its request timeout with the longest observed interruption under migration load. Validate recovery after physical host or gateway loss with an empty local cache.

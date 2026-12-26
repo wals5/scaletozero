@@ -1,0 +1,128 @@
+# See internal/kuberuntime/README.md for prerequisites and Secret keys.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: scaletozero
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: controller
+  namespace: scaletozero
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manage-workers
+  namespace: scaletozero
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: manage-workers
+  namespace: scaletozero
+subjects:
+  - kind: ServiceAccount
+    name: controller
+    namespace: scaletozero
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: manage-workers
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: queue
+  namespace: scaletozero
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scaletozero
+  namespace: scaletozero
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: scaletozero-controller
+  template:
+    metadata:
+      labels:
+        app: scaletozero-controller
+    spec:
+      serviceAccountName: controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: scaletozero:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/scaletozero"]
+          args:
+            - --runtime=kubernetes
+            - --listen=:7070
+            - --db=/data/controller.db
+            - --namespace=scaletozero
+            - --pool=example
+            - --image=scaletozero:dev
+            - --token-secret=stz-worker
+            - --engine-secret=stz-engine
+            - --interval=500ms
+            - --idle-timeout=5s
+            - --max-workers=2
+            - --slots=1
+            - --
+            - /object-worker
+          env:
+            - name: STZ_API_TOKEN
+              valueFrom:
+                secretKeyRef: {name: stz-api, key: token}
+            - name: STZ_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef: {name: stz-worker, key: token}
+          ports:
+            - {name: api, containerPort: 7070}
+          readinessProbe:
+            httpGet: {path: /healthz, port: api}
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          volumeMounts:
+            - {name: queue, mountPath: /data}
+      volumes:
+        - name: queue
+          persistentVolumeClaim: {claimName: queue}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scaletozero
+  namespace: scaletozero
+spec:
+  selector:
+    app: scaletozero-controller
+  ports:
+    - {name: api, port: 7070, targetPort: api}

@@ -1,0 +1,27 @@
+name: VM migration
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  tcp-continuity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.3'
+      - name: Install guest kernel tools and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 flex bison bc libelf-dev libssl-dev
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/scaletozero
+          key: guest-amd64-${{ hashFiles('vm/guest/kernel.config', 'vm/guest/build-kernel.sh') }}
+      - name: Check live migration over mTLS using TCG
+        run: make vm-test

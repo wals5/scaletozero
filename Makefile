@@ -1,0 +1,62 @@
+GO ?= go
+KUBEBUILDER_ASSETS ?= $(HOME)/.local/opt/scaletozero/envtest-1.31.0
+IMAGE ?= scaletozero:dev
+CA_BUNDLE ?= /etc/ssl/certs/ca-certificates.crt
+
+.PHONY: build test vet race coverage integration e2e image smoke kind check
+
+build:
+	CGO_ENABLED=0 GOOS=linux $(GO) build -trimpath -o bin/ ./cmd/...
+
+test:
+	$(GO) test ./...
+
+vet:
+	$(GO) vet ./...
+
+race:
+	$(GO) test -race ./...
+
+coverage:
+	$(GO) test -coverpkg=./... -coverprofile=coverage.out ./...
+	$(GO) tool cover -func=coverage.out | tail -1
+
+integration:
+	@test -x "$(KUBEBUILDER_ASSETS)/kube-apiserver" && test -x "$(KUBEBUILDER_ASSETS)/etcd" || (echo 'Set KUBEBUILDER_ASSETS to the envtest bin directory'; exit 1)
+	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" $(GO) test -count=1 -tags=integration ./internal/kuberuntime
+
+e2e: build
+	python3 tests/local_e2e.py
+	python3 tests/recovery_e2e.py
+	python3 tests/engine_e2e.py
+
+image: build
+	install -m 0644 "$(CA_BUNDLE)" bin/ca-certificates.crt
+	docker build -t $(IMAGE) .
+
+smoke: image
+	IMAGE="$(IMAGE)" bash tests/container.sh
+
+kind: image
+	bash tests/kind.sh
+
+check: vet race e2e
+
+.PHONY: vm vm-test vm-initrd vm-test-initrd vm-kernel
+vm-kernel: bin/vm/bzImage
+
+bin/vm/bzImage: vm/guest/kernel.config vm/guest/build-kernel.sh
+	bash vm/guest/build-kernel.sh
+
+vm-initrd:
+	CA_BUNDLE="$(CA_BUNDLE)" bash vm/guest/build-initramfs.sh
+
+vm: build vm-kernel vm-initrd
+
+vm-test-initrd:
+	mkdir -p bin/vm
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w" -o bin/vm/pressure-engine ./tests/pressureengine
+	VM_ENGINE="$(CURDIR)/bin/vm/pressure-engine" STZ_INITRD_OUTPUT=bin/vm/pressure.cpio.gz CA_BUNDLE="$(CA_BUNDLE)" bash vm/guest/build-initramfs.sh
+
+vm-test: vm vm-test-initrd
+	$(GO) test -p 1 -race -count=1 -timeout=6m -v -tags=vmtest ./internal/vm/network ./internal/vmruntime ./cmd/scaletozero

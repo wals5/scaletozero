@@ -1,0 +1,35 @@
+name: Kubernetes lifecycle
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  kind:
+    name: Multi-node eviction, recovery and scale-to-zero
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.3'
+      - name: Install kind and kubectl
+        run: |
+          go install sigs.k8s.io/kind@v0.27.0
+          bin=$(go env GOPATH)/bin
+          cd "$bin"
+          url=https://dl.k8s.io/release/v1.31.6/bin/linux/amd64/kubectl
+          curl -fsSL --retry 3 "$url" -o kubectl
+          curl -fsSL --retry 3 "$url.sha256" -o kubectl.sha256
+          echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c -
+          chmod +x kubectl
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Verify upload barriers and build worker image
+        run: |
+          go test -race -timeout 1m ./tests/s3gate
+          make image
+      - name: Exercise controller and workers in a disposable cluster
+        run: tests/kind.sh

@@ -1,0 +1,5 @@
+/bin/
+*.db
+*.cover
+coverage.out
+__pycache__/

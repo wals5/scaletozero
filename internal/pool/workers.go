@@ -1,0 +1,211 @@
+package pool
+
+import (
+	"cmp"
+	"context"
+	"log/slog"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/runtime"
+	"github.com/wals5/scaletozero/internal/scaling"
+)
+
+func (w *worker) ready() bool {
+	return !w.draining && w.status.Phase == protocol.Ready && w.status.Active != nil
+}
+
+// An admission fence blocks dispatch and restoration. It does not erase
+// evidence of continuous inactivity while a VM enters standby.
+func (w *worker) accepting() bool {
+	return w.ready() && !w.status.AdmissionBlocked
+}
+
+// Give a starting or unreachable worker a minute to recover. After that it
+// still consumes a hard slot, but cannot satisfy demand on its own.
+func (w *worker) unavailable(now time.Time) bool {
+	if w.ready() || w.instance.Maintenance {
+		w.unavailableSince = time.Time{}
+		return false
+	}
+	if w.unavailableSince.IsZero() {
+		w.unavailableSince = now
+	}
+	return w.active == 0 && now.Sub(w.unavailableSince) >= time.Minute
+}
+
+func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot) {
+	now := view.ObservedAt
+	for _, w := range c.workers {
+		switch {
+		case w.draining:
+			view.Draining++
+		case w.unavailable(now):
+			view.Unavailable++
+		case w.ready() && w.instance.Standby:
+			view.Standby++
+		case w.ready():
+			view.Ready++
+		}
+	}
+	available := view.Workers - view.Draining - view.Unavailable
+	for _, w := range c.workers {
+		idle := w.ready() && w.active == 0 && *w.status.Active == 0 && view.Queued == 0
+		w.idleSince = scaling.IdleSince(w.idleSince, now, idle)
+		if !idle {
+			w.reclaimRequested = false
+		}
+		if c.policy.CanDrain(w.idleSince, now, available, view.Target) {
+			// Fence locally before the first RPC. Even a lost acknowledgment
+			// may mean the worker permanently closed its admission gate.
+			w.draining = true
+			view.Draining++
+			if w.instance.Standby {
+				view.Standby--
+			} else {
+				view.Ready--
+			}
+			available--
+		}
+		if w.draining {
+			c.stop(ctx, w)
+		} else if !w.instance.Standby && !w.reclaimRequested && c.policy.CanReduce(w.idleSince, now) {
+			// One attempt per idle period. Lack of headroom must never
+			// cause repeated reclaim or delay the original drain deadline.
+			w.reclaimRequested = true
+			c.standby.SetStandby(w.ctx, w.instance, true)
+		}
+	}
+	if view.Queued > 0 {
+		if c.standby != nil {
+			c.restore(view.Queued)
+		}
+		missing := min(view.Target-available, c.policy.MaxWorkers-view.Workers)
+		view.Workers += c.provision(ctx, missing)
+	}
+}
+
+// Restore as few workers as possible. Prefer standby on ties so an active
+// request finishing does not displace a pending restore.
+func (c *Controller) restore(queued int) {
+	var candidates []*worker
+	for _, w := range c.workers {
+		if (w.instance.Standby || w.instance.Reduced) && w.accepting() && c.freeSlots(w) > 0 {
+			candidates = append(candidates, w)
+		}
+	}
+	slices.SortFunc(candidates, func(a, b *worker) int {
+		if bySlots := cmp.Compare(c.freeSlots(b), c.freeSlots(a)); bySlots != 0 {
+			return bySlots
+		}
+		if a.instance.Standby != b.instance.Standby {
+			if a.instance.Standby {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.instance.ID, b.instance.ID)
+	})
+	for _, w := range candidates {
+		c.standby.SetStandby(w.ctx, w.instance, false)
+		queued -= c.freeSlots(w)
+		if queued <= 0 {
+			break
+		}
+	}
+}
+
+// Retries use the same name until either Create or List observes that ID.
+func (c *Controller) provision(ctx context.Context, missing int) int {
+	created := 0
+	for created < missing && ctx.Err() == nil {
+		if c.creating == "" {
+			c.creating = "stz-" + protocol.NewID()
+		}
+		if _, err := c.runtime.Create(ctx, c.creating); err != nil {
+			slog.Warn("cannot provision worker", "id", c.creating, "error", err)
+			break
+		}
+		c.creating = ""
+		created++
+	}
+	return created
+}
+
+func (c *Controller) stop(ctx context.Context, w *worker) {
+	if w.active != 0 || w.instance.Deleting || w.instance.Exited || w.status.Phase == "" || w.status.Phase == protocol.Terminating {
+		return
+	}
+	// A hook can recover unknown activity. Termination requires an explicit
+	// positive drain acknowledgment and another atomic check by compute_ctl.
+	if err := c.client.Drain(ctx, w.instance); err != nil {
+		return
+	}
+	if err := c.client.Terminate(ctx, w.instance); err != nil {
+		slog.Warn("termination not confirmed", "worker", w.instance.ID, "error", err)
+	}
+}
+
+// observe reconciles against the runtime's complete inventory. Missing UIDs
+// cancel outstanding requests. Never carry over a previously healthy sample.
+func (c *Controller) observe(ctx context.Context, instances []runtime.Instance) {
+	current := make(map[string]*worker, len(instances))
+	var probes sync.WaitGroup
+	for _, instance := range instances {
+		if c.creating == instance.ID {
+			c.creating = ""
+		}
+		if instance.Exited && !instance.Deleting {
+			// Keep counting this UID until List confirms removal.
+			if err := c.runtime.Delete(ctx, instance); err != nil {
+				slog.Warn("cleanup failed", "worker", instance.ID, "error", err)
+			}
+		}
+		w := c.workers[instance.UID]
+		if w == nil {
+			w = &worker{}
+			w.ctx, w.cancel = context.WithCancel(ctx)
+		}
+		current[instance.UID] = w
+		w.instance, w.status = instance, protocol.Status{}
+		if instance.Exited || instance.Deleting {
+			w.draining = true
+			if instance.Exited {
+				w.cancel()
+			}
+			continue
+		}
+		if instance.Retire {
+			w.draining = true
+		}
+		if instance.URL == "" || instance.Maintenance {
+			continue
+		}
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			s, err := c.client.Status(ctx, instance)
+			if err != nil {
+				if !w.unreachable {
+					slog.Warn("status unavailable", "worker", instance.ID, "error", err)
+				}
+				w.unreachable = true
+				return
+			}
+			w.unreachable = false
+			w.status = s
+			if s.Phase == protocol.Draining || s.Phase == protocol.Terminating {
+				w.draining = true
+			}
+		}()
+	}
+	for uid, w := range c.workers {
+		if current[uid] == nil {
+			w.cancel()
+		}
+	}
+	probes.Wait()
+	c.workers = current
+}

@@ -1,0 +1,331 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1480" height="2260" viewBox="0 0 1480 2260" role="img" aria-labelledby="title desc">
+  <title id="title">ScaleToZero · Engine-independent compute</title>
+  <desc id="desc">A persistent queue signals demand even at zero workers. The autoscaler chooses a target and the reconciler asks the runtime to start processes, Pods or VMs. In each worker compute_ctl launches and supervises a stateless engine. The dispatcher waits for readiness before sending work. Engines access object storage directly. Fresh workload signals guide scaling. Draining blocks new assignments before termination. At zero workers the external trigger remains available. While tasks run, guest pressure drives CPU hotplug and bounded balloon steps. The controller checks free memory after each step and attempts to restore RAM if pressure rises. Optional VM standby reduces CPUs and memory during inactivity, then restores capacity before the next assignment. For VM migration a stable gateway retains TCP forwarding and NAT. The controller copies guest state to a paused target, switches the NIC, resumes the target and releases the source. A lost host requires a new attempt on a replacement VM.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Segoe UI", Arial, "Liberation Sans", sans-serif; font-size: 22px; fill: #edf5ff }
+      .title { font-size: 33px; font-weight: 700 }
+      .section { font-size: 18px; font-weight: 700; letter-spacing: 1.8px }
+      .name { font-size: 25px; font-weight: 700 }
+      .note { font-size: 21px; fill: #ccdaeb }
+      .link { font-size: 21px; font-weight: 600 }
+      .code { font: 600 21px "SFMono-Regular", Consolas, "Liberation Mono", monospace }
+      .num { font-size: 20px; font-weight: 700; fill: #0b1523; text-anchor: middle }
+      .blue { fill: #a7d3ff }
+      .green { fill: #6ce9c3 }
+      .gold { fill: #ffca88 }
+      .purple { fill: #d3bbff }
+      rect { stroke-width: 1.8 }
+      .base { fill: #122236; stroke: #46627d }
+      .control { fill: #1e334a; stroke: #5481a8 }
+      .runtime { fill: #10292f; stroke: #318f7c }
+      .supervisor { fill: #113a37; stroke: #43a58d }
+      .data { fill: #32281f; stroke: #a87d4f }
+      .meta { fill: #2a2345; stroke: #a88ad7 }
+      .icon,.wire { fill: none; stroke-linecap: round; stroke-linejoin: round }
+      .icon { stroke: currentColor; stroke-width: 2.6 }
+      .wire { stroke-width: 3 }
+      .request { stroke: #91bde8; marker-end: url(#blue-arrow) }
+      .task { stroke: #62dfbe; marker-end: url(#green-arrow) }
+      .object { stroke: #f4b86c; marker-end: url(#gold-arrow) }
+      .signal { stroke: #c9a8ff; marker-end: url(#purple-arrow) }
+    </style>
+    <marker id="blue-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#91bde8"/>
+    </marker>
+    <marker id="green-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#62dfbe"/>
+    </marker>
+    <marker id="gold-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#f4b86c"/>
+    </marker>
+    <marker id="purple-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#c9a8ff"/>
+    </marker>
+    <g id="queue" class="icon">
+      <rect x="1" y="2" width="39" height="10" rx="3"/>
+      <rect x="1" y="17" width="39" height="10" rx="3"/>
+      <rect x="1" y="32" width="39" height="10" rx="3"/>
+      <path d="M8 7h3M8 22h3M8 37h3"/>
+    </g>
+    <g id="worker" class="icon">
+      <rect x="6" y="6" width="30" height="30" rx="4"/>
+      <rect x="14" y="14" width="14" height="14" rx="2"/>
+      <path d="M13 1v5M21 1v5M29 1v5M13 36v5M21 36v5M29 36v5M1 13h5M1 21h5M1 29h5M36 13h5M36 21h5M36 29h5"/>
+    </g>
+    <g id="bucket" class="icon">
+      <ellipse cx="22" cy="8" rx="20" ry="7"/>
+      <path d="M2 8l5 29q15 10 30 0l5-29M5 24q17 10 34 0"/>
+    </g>
+    <g id="sliders" class="icon">
+      <path d="M2 8h8m10 0h20M2 22h21m10 0h7M2 36h8m10 0h20"/>
+      <circle cx="15" cy="8" r="5"/><circle cx="28" cy="22" r="5"/><circle cx="15" cy="36" r="5"/>
+    </g>
+  </defs>
+
+  <rect width="1480" height="2260" rx="20" fill="#0b1523"/>
+  <text x="26" y="46" class="title">ScaleToZero <tspan class="green">· Engine-independent compute</tspan></text>
+  <text x="1454" y="44" text-anchor="end" class="section blue">STATELESS WORKERS</text>
+
+  <!-- Demand is observable even when the worker pool is empty. -->
+  <g id="control-plane">
+    <rect x="24" y="70" width="1432" height="176" rx="16" class="base"/>
+    <text x="46" y="102" class="section blue">SHARED CONTROL PLANE</text>
+    <text x="1434" y="102" text-anchor="end" class="note">Available at zero workers</text>
+    <g text-anchor="middle">
+      <rect x="46" y="122" width="242" height="102" rx="12" class="control"/>
+      <use xlink:href="#queue" transform="translate(63 142) scale(.75)" color="#a7d3ff"/>
+      <text x="186" y="167" class="name">Work source</text>
+      <text x="167" y="200" class="note">Job API + queue</text>
+      <rect x="454" y="122" width="250" height="102" rx="12" class="control"/>
+      <text x="579" y="164" class="name">Autoscaler</text>
+      <text x="579" y="200" class="note">Backlog + limits</text>
+      <rect x="854" y="122" width="238" height="102" rx="12" class="control"/>
+      <text x="973" y="164" class="name">Reconciler</text>
+      <text x="973" y="200" class="note">Worker IDs + slots</text>
+      <rect x="1202" y="122" width="232" height="102" rx="12" class="control"/>
+      <text x="1318" y="164" class="name">Runtime</text>
+      <text x="1318" y="200" class="note">Process · Pod · VM</text>
+    </g>
+    <path class="wire request" d="M289 183H449"/>
+    <circle cx="317" cy="155" r="15" class="blue"/><text x="317" y="162" class="num">1</text>
+    <text x="341" y="162" class="link blue">Demand</text>
+    <path class="wire request" d="M705 183H849"/>
+    <circle cx="732" cy="155" r="15" class="blue"/><text x="732" y="162" class="num">2</text>
+    <text x="756" y="162" class="link blue">Target</text>
+    <path class="wire request" d="M1093 183H1197"/>
+    <text x="1147" y="162" text-anchor="middle" class="link blue">Apply</text>
+  </g>
+
+  <!-- Only the worker pool disappears at zero. -->
+  <g id="worker-instance">
+    <rect x="446" y="337" width="648" height="680" rx="16" class="runtime"/>
+    <text x="770" y="373" text-anchor="middle" class="section green">WORKER · 0 TO N REPLICAS</text>
+
+    <rect x="468" y="397" width="604" height="258" rx="12" class="supervisor"/>
+    <use xlink:href="#sliders" transform="translate(492 418) scale(.86)" color="#6ce9c3"/>
+    <text x="547" y="447" class="code green" style="font-size:30px">compute_ctl</text>
+    <text x="1048" y="445" text-anchor="end" class="note">Worker supervisor</text>
+    <path d="M490 468H1050" stroke="#318f7c" stroke-width="1.8"/>
+    <g text-anchor="middle">
+      <text x="625" y="502" class="link green">Process supervisor</text>
+      <text x="625" y="533" class="note">Launch · signal · reap</text>
+      <text x="912" y="502" class="link green">Activity monitor</text>
+      <text x="912" y="533" class="note">Probes + active calls</text>
+      <path d="M769 484V543" stroke="#318f7c" stroke-width="1.8"/>
+      <rect x="490" y="564" width="560" height="69" rx="10" class="meta" stroke-dasharray="8 6"/>
+      <text x="770" y="592" class="link purple">Optional engine adapter</text>
+      <text x="770" y="619" class="note">Fence background tasks · confirm drain</text>
+    </g>
+    <path class="wire task" d="M562 656V745"/>
+    <circle cx="592" cy="702" r="15" class="green"/><text x="592" y="709" class="num">4</text>
+    <text x="616" y="709" class="link green">Start + send task</text>
+    <path class="wire signal" d="M993 749V660"/>
+    <text x="973" y="709" text-anchor="end" class="link purple">Health + result</text>
+
+    <rect x="468" y="750" width="604" height="243" rx="12" class="supervisor"/>
+    <use xlink:href="#worker" transform="translate(493 771) scale(.98)" color="#6ce9c3"/>
+    <text x="554" y="801" class="name green">Stateless compute engine</text>
+    <text x="1048" y="801" text-anchor="end" class="note">Child process</text>
+    <path d="M490 825H1050" stroke="#318f7c" stroke-width="1.8"/>
+    <g text-anchor="middle">
+      <text x="624" y="862" class="link">Execution</text>
+      <text x="624" y="896" class="note">Independent tasks</text>
+      <text x="911" y="862" class="link">Scratch space</text>
+      <text x="911" y="896" class="note">Bounded memory</text>
+      <path d="M769 842V903" stroke="#318f7c" stroke-width="1.8"/>
+      <rect x="490" y="927" width="560" height="45" rx="8" class="data" stroke-dasharray="8 6"/>
+      <text x="770" y="956" class="link gold">Local disk · evictable input cache only</text>
+    </g>
+  </g>
+
+  <!-- Control requests go to the supervisor. The wrapper forwards task descriptors to the engine. -->
+  <g id="control-paths">
+    <path d="M1318 225V426H1077" class="wire request"/>
+    <circle cx="1149" cy="396" r="15" class="blue"/><text x="1149" y="403" class="num">3</text>
+    <text x="1174" y="403" class="link blue">Start worker</text>
+    <path d="M489 396V229" class="wire signal"/>
+    <circle cx="521" cy="286" r="15" class="purple"/><text x="521" y="293" class="num">6</text>
+    <text x="546" y="293" class="link purple">Status + activity</text>
+    <path d="M1044 225V392" class="wire request"/>
+    <circle cx="823" cy="286" r="15" class="blue"/><text x="823" y="293" class="num">7</text>
+    <text x="849" y="293" class="link blue">Drain and stop</text>
+  </g>
+
+  <g id="dispatch">
+    <rect x="24" y="337" width="280" height="680" rx="16" class="base"/>
+    <text x="164" y="373" class="section blue" text-anchor="middle">DISPATCHER</text>
+    <path d="M164 225V332" class="wire request"/>
+    <text x="184" y="293" class="link blue">Pending work</text>
+    <g text-anchor="middle">
+      <rect x="44" y="397" width="240" height="219" rx="12" class="control"/>
+      <text x="164" y="439" class="name">Readiness gate</text>
+      <text x="164" y="481" class="note">Check worker ID,</text>
+      <text x="164" y="510" class="note">capacity and</text>
+      <text x="164" y="539" class="note">available slots</text>
+      <text x="164" y="589" class="link blue">Lease one task</text>
+      <path class="wire request" d="M164 617V700"/>
+      <text x="184" y="668" class="link blue" text-anchor="start">Track</text>
+      <rect x="44" y="705" width="240" height="288" rx="12" class="control"/>
+      <text x="164" y="750" class="name">Work tracking</text>
+      <text x="164" y="796" class="note">Keep the lease</text>
+      <text x="164" y="826" class="note">through commit</text>
+      <path d="M65 852H263" stroke="#5481a8" stroke-width="1.5"/>
+      <text x="164" y="893" class="note">Publish one key</text>
+      <text x="164" y="923" class="note">per job in the</text>
+      <text x="164" y="953" class="note">queue database</text>
+    </g>
+    <path class="wire signal" d="M467 507H289"/>
+    <text x="376" y="485" text-anchor="middle" class="link purple">Ready</text>
+    <path class="wire task" d="M285 592H463"/>
+    <circle cx="320" cy="564" r="15" class="green"/><text x="320" y="571" class="num">5</text>
+    <text x="344" y="571" class="link green">Dispatch</text>
+    <path class="wire task" d="M467 638H378V779H289"/>
+    <text x="376" y="813" text-anchor="middle" class="link green">Result key</text>
+  </g>
+
+  <!-- Safety checks are policy conditions, not another in-container service. -->
+  <g id="scaling-policy">
+    <rect x="1134" y="470" width="322" height="547" rx="16" class="base"/>
+    <text x="1295" y="508" class="section blue" text-anchor="middle">SCALING POLICY</text>
+    <g text-anchor="middle">
+      <text x="1295" y="557" class="name green">Scale out</text>
+      <text x="1295" y="594" class="note">Backlog exceeds</text>
+      <text x="1295" y="622" class="note">available capacity</text>
+      <path d="M1156 649H1434" stroke="#46627d" stroke-width="1.6"/>
+      <text x="1295" y="691" class="name blue">Scale in</text>
+      <text x="1295" y="727" class="note">Block new assignments</text>
+      <text x="1295" y="755" class="note">Wait for work to finish</text>
+      <path d="M1156 782H1434" stroke="#46627d" stroke-width="1.6"/>
+      <text x="1295" y="825" class="name purple">Scale to zero</text>
+      <text x="1295" y="861" class="note">No pending or active work</text>
+      <text x="1295" y="891" class="note">Idle timeout elapsed</text>
+      <rect x="1154" y="923" width="282" height="70" rx="10" class="meta"/>
+      <text x="1295" y="953" class="link purple">Stale or missing data</text>
+      <text x="1295" y="981" class="note">Keep workers running</text>
+    </g>
+  </g>
+
+  <g id="storage">
+    <rect x="24" y="1101" width="1432" height="185" rx="16" class="base"/>
+    <use xlink:href="#bucket" transform="translate(49 1142)" color="#ffca88"/>
+    <text x="113" y="1175" class="name">Object storage</text>
+    <text x="49" y="1215" class="note">Durable across worker lifetimes</text>
+    <text x="49" y="1246" class="note">Direct access from the engine</text>
+    <g text-anchor="middle">
+      <rect x="415" y="1124" width="303" height="139" rx="12" class="data"/>
+      <text x="566" y="1165" class="name gold">Input partitions</text>
+      <text x="566" y="1201" class="note">Immutable keys</text>
+      <text x="566" y="1237" class="code gold">inputs/hour=09/</text>
+      <rect x="790" y="1124" width="644" height="139" rx="12" class="data"/>
+      <text x="1112" y="1165" class="name gold">Attempt output</text>
+      <text x="1112" y="1201" class="note">Each retry writes a new object</text>
+      <text x="1112" y="1237" class="code gold">results/{job}/{attempt}/data</text>
+    </g>
+    <path class="wire object" d="M566 1123V998"/>
+    <text x="544" y="1067" text-anchor="end" class="link gold">Read input</text>
+    <path class="wire object" d="M943 994V1119"/>
+    <text x="921" y="1067" text-anchor="end" class="link gold">Write output</text>
+  </g>
+  <!-- The optional VM backend, expanded to show endpoint ownership. -->
+  <g id="vm-network">
+    <rect x="24" y="1310" width="1432" height="858" rx="16" class="base"/>
+    <text x="48" y="1354" class="section blue">VM RUNTIME · PLACEMENT AND LIVE MIGRATION</text>
+    <text x="1432" y="1354" text-anchor="end" class="note">Same worker UID, guest IP and MAC across hosts</text>
+    <g text-anchor="middle">
+      <rect x="48" y="1384" width="378" height="262" rx="14" class="runtime"/>
+      <text x="237" y="1424" class="section green">SOURCE · HOST A</text>
+      <text x="237" y="1463" class="name">vm-node · QEMU</text>
+      <rect x="68" y="1484" width="338" height="100" rx="10" class="supervisor"/>
+      <text x="237" y="1524" class="link green">Linux · virtio NIC</text>
+      <text x="237" y="1561" class="note">compute_ctl + engine</text>
+      <text x="237" y="1623" class="note">Run during pre-copy · pause</text>
+
+      <rect x="534" y="1384" width="412" height="262" rx="14" class="control"/>
+      <text x="740" y="1424" class="section blue">CONTROLLER HOST</text>
+      <text x="740" y="1463" class="name">Stable gateway</text>
+      <text x="740" y="1503" class="note">Inbound TCP · outbound NAT</text>
+      <text x="740" y="1536" class="note">Forwarding stays in place</text>
+      <path d="M558 1560H922" stroke="#5481a8" stroke-width="1.8"/>
+      <text x="740" y="1595" class="link blue">Ethernet frame switch</text>
+      <text x="740" y="1625" class="note">One active NIC at a time</text>
+
+      <rect x="1054" y="1384" width="378" height="262" rx="14" class="runtime"/>
+      <text x="1243" y="1424" class="section green">TARGET · HOST B</text>
+      <text x="1243" y="1463" class="name">vm-node · QEMU</text>
+      <rect x="1074" y="1484" width="338" height="100" rx="10" class="supervisor"/>
+      <text x="1243" y="1524" class="link green">Restored Linux guest</text>
+      <text x="1243" y="1561" class="note">Same TCP sockets</text>
+      <text x="1243" y="1623" class="note">Resume after NIC switch</text>
+      <text x="480" y="1497" class="link green">Before</text>
+      <path d="M427 1526H530" class="wire task"/>
+      <path d="M533 1548H430" class="wire task"/>
+      <text x="1000" y="1497" class="link green">After</text>
+      <path d="M947 1526H1050" class="wire task"/>
+      <path d="M1053 1548H950" class="wire task"/>
+
+      <path d="M237 1647V1714H530" class="wire signal"/>
+      <text x="382" y="1697" class="link purple">RAM + device state</text>
+      <rect x="534" y="1670" width="412" height="88" rx="12" class="meta"/>
+      <text x="740" y="1706" class="link purple">Migration relay · mTLS</text>
+      <text x="740" y="1739" class="note">QMP controls both hosts</text>
+      <path d="M947 1714H1243V1650" class="wire signal"/>
+      <text x="1095" y="1697" class="link purple">Restore state</text>
+
+      <path d="M48 1783H1432" stroke="#46627d" stroke-width="1.8"/>
+      <path d="M382 1804V1900M740 1804V1900M1098 1804V1900" stroke="#46627d" stroke-width="1.8"/>
+      <text x="203" y="1824" class="link blue">Automatic standby</text>
+      <text x="203" y="1860" class="note">Idle → reduce CPU and RAM</text>
+      <text x="203" y="1891" class="note">Restore before dispatch</text>
+      <text x="561" y="1824" class="link purple">Pre-copy failure</text>
+      <text x="561" y="1860" class="note">Discard the paused target</text>
+      <text x="561" y="1891" class="note">Keep the source link</text>
+      <text x="919" y="1824" class="link gold">Host loss</text>
+      <text x="919" y="1860" class="note">Boot on a fallback host</text>
+      <text x="919" y="1891" class="note">New UID and attempt</text>
+      <text x="1277" y="1824" class="link green">Scale to zero</text>
+      <text x="1277" y="1860" class="note">Drain and power off</text>
+      <text x="1277" y="1891" class="note">Release ports and lease</text>
+    </g>
+    <g id="active-resize">
+      <path d="M48 1918H1432" stroke="#46627d" stroke-width="1.8"/>
+      <text x="48" y="1953" class="section blue">ACTIVE VM RESIZING · OPTIONAL</text>
+      <text x="1432" y="1953" class="note" text-anchor="end">Existing tasks continue · restore full size before new work</text>
+      <g text-anchor="middle">
+        <rect x="48" y="1974" width="403" height="132" rx="12" class="runtime"/>
+        <text x="249" y="2010" class="link green">Linux guest + QMP</text>
+        <text x="249" y="2046" class="note">CPU time · free and available RAM</text>
+        <text x="249" y="2080" class="note">Reclaim · OOM · balloon size</text>
+
+        <path d="M452 2040H529" class="wire signal"/>
+        <rect x="534" y="1974" width="412" height="132" rx="12" class="meta"/>
+        <text x="740" y="2010" class="link purple">Pressure policy</text>
+        <text x="740" y="2046" class="note">Grow on sustained CPU or low RAM</text>
+        <text x="740" y="2080" class="note">Shrink after cooldown and quiet</text>
+
+        <path d="M947 2040H1025" class="wire request"/>
+        <rect x="1029" y="1974" width="403" height="132" rx="12" class="control"/>
+        <text x="1230" y="2010" class="link blue">compute_ctl + VM runtime</text>
+        <text x="1230" y="2046" class="note">Pause admissions · recheck load</text>
+        <text x="1230" y="2080" class="note">CPU hotplug · 16 MiB balloon steps</text>
+        <path d="M1230 2107V2138H1044" class="wire" stroke="#c9a8ff"/>
+        <path d="M436 2138H249V2110" class="wire signal"/>
+        <text x="740" y="2145" class="link purple">Verify each step · restore RAM if pressure rises</text>
+      </g>
+    </g>
+  </g>
+  <g id="legend" transform="translate(0 884)">
+    <path d="M24 1310H1456" stroke="#46627d" stroke-width="1.6"/>
+    <path d="M28 1343H77" class="wire request"/>
+    <text x="91" y="1351" class="note">Lifecycle</text>
+    <path d="M238 1343H287" class="wire task"/>
+    <text x="301" y="1351" class="note">Work + traffic</text>
+    <path d="M539 1343H588" class="wire signal"/>
+    <text x="602" y="1351" class="note">State + metrics</text>
+    <path d="M824 1343H873" class="wire object"/>
+    <text x="887" y="1351" class="note">Object I/O</text>
+    <rect x="1095" y="1331" width="46" height="25" rx="5" class="meta" stroke-dasharray="7 5"/>
+    <text x="1157" y="1351" class="note">Optional component</text>
+  </g>
+</svg>

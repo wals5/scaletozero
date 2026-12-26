@@ -1,0 +1,66 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wals5/scaletozero/internal/jobs"
+)
+
+func TestShutdownPersistsPendingQueue(t *testing.T) {
+	t.Setenv("STZ_API_TOKEN", "test")
+	t.Setenv("STZ_WORKER_TOKEN", "")
+	path := filepath.Join(t.TempDir(), "db")
+	c, err := parse([]string{"--db=" + path, "--interval=1h", "--compute-ctl=/bin/false", "--", "engine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, c, ln) }()
+	request := func(method, path, body string, code int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, "http://"+ln.Addr().String()+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer test")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != code {
+			t.Fatal(resp.Status)
+		}
+	}
+	request("GET", "/healthz", "", 200)
+	// No worker should start between submission and shutdown.
+	for i := range 3 {
+		request("POST", "/v1/jobs", fmt.Sprintf(`{"id":"job%d","input":"inputs/file"}`, i), 202)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	store, err := jobs.Open(path, c.maxAttempts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if counts, err := store.Counts(); err != nil || counts != (jobs.Counts{Queued: 3}) {
+		t.Fatal(counts, err)
+	}
+}

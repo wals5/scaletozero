@@ -1,0 +1,28 @@
+name: Controller and workers
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.3'
+      - run: make check
+      - run: make coverage
+      - name: Install Kubernetes API test binaries
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v1.31.0/envtest-v1.31.0-linux-amd64.tar.gz -o k8s.tgz
+          echo 'b72c0c764c797e6b2cfd6d417abdad7b25d4fbc9f8475edeb44c8dd598999b76  k8s.tgz' | sha256sum --check
+          tar -xzf k8s.tgz
+          echo "KUBEBUILDER_ASSETS=$RUNNER_TEMP/controller-tools/envtest" >> "$GITHUB_ENV"
+      - run: make integration
+      - run: make smoke

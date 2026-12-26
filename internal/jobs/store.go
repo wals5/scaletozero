@@ -1,0 +1,238 @@
+// Package jobs owns the durable FIFO and the one authoritative result pointer
+// per job. A controller holds an exclusive lock on the database for its lifetime.
+package jobs
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/wals5/scaletozero/internal/protocol"
+	bolt "go.etcd.io/bbolt"
+)
+
+type State string
+
+const (
+	Queued    State = "queued"
+	Running   State = "running"
+	Succeeded State = "succeeded"
+	Failed    State = "failed"
+)
+
+type Job struct {
+	ID       string           `json:"id"`
+	Input    string           `json:"input"`
+	State    State            `json:"state"`
+	Attempts int              `json:"attempts"`
+	Worker   string           `json:"worker,omitempty"`
+	Attempt  string           `json:"attempt,omitempty"`
+	Result   *protocol.Result `json:"result,omitempty"`
+	Error    string           `json:"error,omitempty"`
+}
+
+type Store struct {
+	db          *bolt.DB
+	maxAttempts int
+}
+
+var (
+	ErrConflict = errors.New("job ID is already bound to another input")
+	ErrMissing  = errors.New("job not found")
+	ErrInvalid  = errors.New("invalid job ID or input key")
+	ErrStale    = errors.New("attempt is no longer current")
+	records     = []byte("jobs")
+	queue       = []byte("queue")
+	leases      = []byte("leases")
+)
+
+func Open(path string, maxAttempts int) (*Store, error) {
+	if maxAttempts < 1 {
+		return nil, errors.New("max attempts must be positive")
+	}
+	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: db, maxAttempts: maxAttempts}
+	if err = db.Update(s.recover); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// No worker from an earlier controller can publish through this transaction.
+// A retry always uses a different output key, even if the old child is alive.
+func (s *Store) recover(tx *bolt.Tx) error {
+	for _, name := range [][]byte{records, queue, leases} {
+		if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+			return err
+		}
+	}
+	pending := tx.Bucket(leases)
+	for k, _ := pending.Cursor().First(); k != nil; k, _ = pending.Cursor().First() {
+		j, err := read(tx, string(k))
+		if err != nil {
+			return err
+		}
+		if err = s.complete(tx, j, nil, "controller restarted during execution", true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func read(tx *bolt.Tx, id string) (Job, error) {
+	v := tx.Bucket(records).Get([]byte(id))
+	if v == nil {
+		return Job{}, ErrMissing
+	}
+	var j Job
+	err := json.Unmarshal(v, &j)
+	return j, err
+}
+
+func save(tx *bolt.Tx, j Job) error {
+	v, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	return tx.Bucket(records).Put([]byte(j.ID), v)
+}
+
+func enqueue(tx *bolt.Tx, j Job) error {
+	q := tx.Bucket(queue)
+	seq, err := q.NextSequence()
+	if err != nil {
+		return err
+	}
+	if err = q.Put(binary.BigEndian.AppendUint64(nil, seq), []byte(j.ID)); err != nil {
+		return err
+	}
+	j.State = Queued
+	j.Worker = ""
+	j.Attempt = ""
+	return save(tx, j)
+}
+
+func (s *Store) Submit(id, input string) (j Job, created bool, err error) {
+	if !protocol.ValidID(id) || !protocol.ValidInput(input) {
+		return Job{}, false, ErrInvalid
+	}
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		prev, e := read(tx, id)
+		if e == nil {
+			if prev.Input != input {
+				return ErrConflict
+			}
+			j = prev
+			return nil
+		}
+		if !errors.Is(e, ErrMissing) {
+			return e
+		}
+		j = Job{ID: id, Input: input, State: Queued}
+		created = true
+		return enqueue(tx, j)
+	})
+	return
+}
+
+func (s *Store) Get(id string) (j Job, err error) {
+	err = s.db.View(func(tx *bolt.Tx) error {
+		var e error
+		j, e = read(tx, id)
+		return e
+	})
+	return
+}
+
+type Counts struct {
+	Queued  int `json:"queued"`
+	Running int `json:"running"`
+}
+
+func (s *Store) Counts() (c Counts, err error) {
+	err = s.db.View(func(tx *bolt.Tx) error {
+		// We only append to the tail and remove from the head. The sequence
+		// is gapless, so queue length needs no scan even with a large backlog.
+		q := tx.Bucket(queue)
+		if first, _ := q.Cursor().First(); first != nil {
+			c.Queued = int(q.Sequence() - binary.BigEndian.Uint64(first) + 1)
+		}
+		c.Running = tx.Bucket(leases).Stats().KeyN
+		return nil
+	})
+	return
+}
+
+// Claim and Finish are the only transitions into and out of Running.
+func (s *Store) Claim(worker string) (task protocol.Task, ok bool, err error) {
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		q := tx.Bucket(queue)
+		k, id := q.Cursor().First()
+		if k == nil {
+			return nil
+		}
+		j, e := read(tx, string(id))
+		if e != nil {
+			return e
+		}
+		if j.State != Queued {
+			return fmt.Errorf("job %s is not queued", j.ID)
+		}
+		if e = q.Delete(k); e != nil {
+			return e
+		}
+		j.State = Running
+		j.Worker = worker
+		j.Attempts++
+		j.Attempt = protocol.NewID()
+		j.Error = ""
+		if e = tx.Bucket(leases).Put([]byte(j.ID), []byte(j.Attempt)); e != nil {
+			return e
+		}
+		task = protocol.Task{ID: j.ID, Attempt: j.Attempt, Input: j.Input, Output: protocol.OutputKey(j.ID, j.Attempt)}
+		ok = true
+		return save(tx, j)
+	})
+	return
+}
+
+func (s *Store) Finish(task protocol.Task, result *protocol.Result, reason string, retry bool) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		j, err := read(tx, task.ID)
+		if err != nil {
+			return err
+		}
+		if j.State != Running || j.Attempt != task.Attempt || j.Input != task.Input {
+			return ErrStale
+		}
+		if result != nil && (result.Output != protocol.OutputKey(j.ID, j.Attempt) || result.Bytes < 0) {
+			return errors.New("invalid result for attempt")
+		}
+		return s.complete(tx, j, result, reason, retry)
+	})
+}
+
+func (s *Store) complete(tx *bolt.Tx, j Job, result *protocol.Result, reason string, retry bool) error {
+	if err := tx.Bucket(leases).Delete([]byte(j.ID)); err != nil {
+		return err
+	}
+	if result != nil {
+		j.Result = result
+		j.State = Succeeded
+	} else {
+		j.Error = reason
+		if retry && j.Attempts < s.maxAttempts {
+			return enqueue(tx, j)
+		}
+		j.State = Failed
+	}
+	return save(tx, j)
+}

@@ -1,0 +1,35 @@
+// Package runtime isolates worker provisioning from scheduling and dispatch.
+package runtime
+
+import "context"
+
+type Instance struct {
+	ID          string // unique for the lifetime of this worker
+	UID         string // runtime-assigned identity, used as a delete precondition
+	URL         string // empty until an address is available
+	Exited      bool   // confirmed terminal
+	Deleting    bool
+	Retire      bool // request an orderly drain, even if new work is queued
+	Reduced     bool // pressure-sized for existing work, restore before another claim
+	Standby     bool // reduced capacity or transition, must be restored before dispatch
+	Maintenance bool // temporarily skip dispatch and drain, retaining active claims
+}
+
+type Runtime interface {
+	List(ctx context.Context) ([]Instance, error)
+	Create(ctx context.Context, id string) (Instance, error)
+	Delete(ctx context.Context, instance Instance) error
+}
+
+// Standby is optional. SetStandby schedules a change without blocking the
+// pool. A fresh List must confirm full capacity before any work is claimed.
+type Standby interface {
+	SetStandby(ctx context.Context, instance Instance, reduced bool)
+}
+
+// DispatchGuard registers a request before Claim so concurrent maintenance
+// can account for work still in transit to the supervisor. On success, call
+// finish once when the request returns or the claim is abandoned.
+type DispatchGuard interface {
+	BeginDispatch(instance Instance) (finish func(), ok bool)
+}

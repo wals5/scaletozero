@@ -1,0 +1,413 @@
+// Package vmruntime implements a managed pool of diskless VMs. Worker
+// identity and the network gateway outlive the QEMU process on either host.
+package vmruntime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/runtime"
+	"github.com/wals5/scaletozero/internal/scaling/pressure"
+	"github.com/wals5/scaletozero/internal/vm/guest"
+	"github.com/wals5/scaletozero/internal/vm/network"
+	"github.com/wals5/scaletozero/internal/vm/node"
+	"github.com/wals5/scaletozero/internal/vm/qmp"
+	"github.com/wals5/scaletozero/internal/workerclient"
+)
+
+var (
+	ErrMissing  = errors.New("VM not found")
+	ErrConflict = errors.New("VM identity, host or lifecycle conflict")
+	ErrTarget   = errors.New("invalid VM target")
+)
+
+type Config struct {
+	Hosts     map[string]node.Host
+	Initial   string
+	Fallbacks []string
+	QEMU      string
+	Token     string
+	Args, Env []string
+	Ports     []int
+	CPUs      int
+	MemoryMiB int64
+	IdleSize  Size             // zero disables automatic standby
+	Pressure  *pressure.Policy // nil disables active resizing
+}
+
+type Runtime struct {
+	config    Config
+	worker    *workerclient.Client
+	lifecycle sync.Mutex // serialize process creation and reaping outside the inventory lock
+	mu        sync.Mutex
+	vms       map[string]*machine
+	closed    bool
+}
+
+var _ runtime.Runtime = (*Runtime)(nil)
+
+type machine struct {
+	instance        runtime.Instance
+	spec            node.Spec
+	gw              *network.Gateway
+	host            string
+	operation       string
+	standby         bool
+	reduced         bool
+	auto            *autoControl
+	retryAt         time.Time
+	restoreFailures int
+	requests        int // dispatched locally, including calls still on the wire
+	dispatchVersion uint64
+	// Only the holder of the operation may change the running machine.
+	running node.Machine
+	done    chan struct{}
+}
+
+func New(cfg Config) (*Runtime, error) {
+	if cfg.QEMU == "" || cfg.Token == "" || len(cfg.Args) == 0 || cfg.Hosts[cfg.Initial] == nil {
+		return nil, errors.New("provide QEMU, a worker token, an initial VM host and engine arguments")
+	}
+	for name, h := range cfg.Hosts {
+		if !protocol.ValidID(name) || h == nil {
+			return nil, errors.New("invalid VM host")
+		}
+	}
+	hosts := map[string]bool{cfg.Initial: true}
+	for _, name := range cfg.Fallbacks {
+		if hosts[name] || cfg.Hosts[name] == nil {
+			return nil, fmt.Errorf("duplicate or unknown fallback host %q", name)
+		}
+		hosts[name] = true
+	}
+	if cfg.CPUs < 1 || cfg.CPUs > node.MaxCPUs || cfg.MemoryMiB < node.MinMemoryMiB || cfg.MemoryMiB > node.MaxMemoryMiB {
+		return nil, errors.New("VM ceiling must be 1..64 CPUs, 256..1048576 MiB")
+	}
+	ceiling := Size{cfg.CPUs, cfg.MemoryMiB}
+	if idle := cfg.IdleSize; idle != (Size{}) && (!idle.valid(ceiling) || idle == ceiling) {
+		return nil, errors.New("standby size must fit the VM and reduce at least one resource")
+	}
+	if cfg.Pressure != nil {
+		policy := *cfg.Pressure
+		policy.Max = pressure.Size(ceiling)
+		if err := policy.Validate(); err != nil {
+			return nil, err
+		}
+		cfg.Pressure = &policy
+	}
+	seen := map[int]bool{network.Control: true, network.Resources: true}
+	for _, port := range cfg.Ports {
+		if seen[port] || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid or reserved VM port %d", port)
+		}
+		seen[port] = true
+	}
+	return &Runtime{config: cfg, worker: workerclient.New(cfg.Token, time.Minute), vms: make(map[string]*machine)}, nil
+}
+
+func monitor(m node.Machine) *qmp.Client {
+	return qmp.New(func(ctx context.Context) (net.Conn, error) { return m.Dial(ctx, node.QMP) })
+}
+
+func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, error) {
+	r.lifecycle.Lock()
+	defer r.lifecycle.Unlock()
+	if r.closed {
+		return runtime.Instance{}, net.ErrClosed
+	}
+	if !protocol.ValidID(id) {
+		return runtime.Instance{}, ErrTarget
+	}
+	r.mu.Lock()
+	if m := r.vms[id]; m != nil {
+		defer r.mu.Unlock()
+		return m.current(), nil
+	}
+	r.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cfg := r.config
+	gw, err := network.Open(ctx, cfg.QEMU, cfg.Ports)
+	if err != nil {
+		return runtime.Instance{}, err
+	}
+	uid := protocol.NewID()
+	spec := node.Spec{ID: id, UID: uid, CPUs: cfg.CPUs, MemoryMiB: cfg.MemoryMiB,
+		MAC:   fmt.Sprintf("02:%s:%s:%s:%s:%s", uid[:2], uid[2:4], uid[4:6], uid[6:8], uid[8:10]),
+		Guest: guest.Config{ID: id, Token: cfg.Token, Args: cfg.Args, Env: cfg.Env},
+	}
+	host, vm, err := cfg.place(ctx, spec, gw)
+	if err != nil {
+		gw.Close()
+		return runtime.Instance{}, err
+	}
+	i := runtime.Instance{ID: id, UID: uid, URL: "http://" + gw.Address(network.Control)}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := &machine{instance: i, spec: spec, gw: gw, host: host, running: vm}
+	r.vms[id] = m
+	if cfg.Pressure != nil {
+		r.startPressure(m, *cfg.Pressure)
+	}
+	return i, nil
+}
+
+// place tries only explicitly allowed boot hosts. Reserve part of the
+// creation deadline for each remaining node so one stalled launch cannot
+// consume the whole budget. A successful NIC commit ends placement.
+func (cfg Config) place(ctx context.Context, spec node.Spec, gw *network.Gateway) (string, node.Machine, error) {
+	hosts := append([]string{cfg.Initial}, cfg.Fallbacks...)
+	deadline, _ := ctx.Deadline()
+	var failures error
+	for index, name := range hosts {
+		if err := ctx.Err(); err != nil {
+			return "", nil, errors.Join(failures, err)
+		}
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(hosts)-index))
+		vm, port, err := launch(attempt, cfg.Hosts[name], spec, gw)
+		cancel()
+		if err == nil {
+			if err = port.Commit(); err == nil {
+				return name, vm, nil
+			}
+			port.Abort()
+			err = errors.Join(err, vm.Close())
+		}
+		failures = errors.Join(failures, fmt.Errorf("VM host %s: %w", name, err))
+		slog.Warn("VM placement failed", "worker", spec.ID, "host", name, "error", err)
+	}
+	return "", nil, failures
+}
+
+func launch(ctx context.Context, host node.Host, spec node.Spec, gw *network.Gateway) (node.Machine, *network.Port, error) {
+	vm, err := host.Launch(ctx, spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	link, err := vm.Dial(ctx, node.Ethernet)
+	if err != nil {
+		vm.Close()
+		return nil, nil, err
+	}
+	p, err := gw.Prepare(link)
+	if err != nil {
+		vm.Close()
+		return nil, nil, err
+	}
+	return vm, p, nil
+}
+
+func (m *machine) current() runtime.Instance {
+	i := m.instance
+	i.Retire = m.restoreFailures >= maxRestoreFailures
+	i.Reduced = m.reduced
+	i.Standby = m.standby || m.operation == "reclaim" || m.operation == "restore"
+	i.Maintenance = m.operation == "migrate" || m.operation == "resize" || m.operation == "adjust"
+	select {
+	case <-m.gw.Done():
+		i.Exited = true
+	default:
+	}
+	return i
+}
+
+func (r *Runtime) List(ctx context.Context) ([]runtime.Instance, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]runtime.Instance, 0, len(r.vms))
+	for _, m := range r.vms {
+		out = append(out, m.current())
+	}
+	return out, ctx.Err()
+}
+
+type Info struct {
+	ID           string          `json:"id"`
+	UID          string          `json:"uid"`
+	Host         string          `json:"host"`
+	Pressure     *PressureStatus `json:"pressure,omitempty"`
+	Operation    string          `json:"operation,omitempty"`
+	Standby      bool            `json:"standby"`
+	Retiring     bool            `json:"retiring,omitempty"`
+	Exited       bool            `json:"exited"`
+	MaxCPUs      int             `json:"max_cpus"`
+	MaxMemoryMiB int64           `json:"max_memory_mib"`
+	Forwards     map[int]string  `json:"forwards,omitempty"`
+}
+
+func (r *Runtime) Inventory() []Info {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Info, 0, len(r.vms))
+	for _, m := range r.vms {
+		i := m.current()
+		info := Info{ID: i.ID, UID: i.UID, Host: m.host, Operation: m.operation, Standby: i.Standby, Retiring: i.Retire, Exited: i.Exited,
+			MaxCPUs: m.spec.CPUs, MaxMemoryMiB: m.spec.MemoryMiB, Forwards: map[int]string{}}
+		if m.auto != nil {
+			stats := m.auto.stats
+			if stats.State != "unavailable" {
+				stats.Reason = ""
+			}
+			info.Pressure = &stats
+		}
+		for _, port := range r.config.Ports {
+			info.Forwards[port] = m.gw.Address(port)
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out
+}
+
+// Serialize maintenance with deletion per worker. The inventory stays
+// responsive during pre-copy, and existing task contexts stay alive.
+func (r *Runtime) begin(ctx context.Context, id, uid, op string) (*machine, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Let read-only sampling finish instead of returning intermittent
+	// conflicts to API clients. An actual adjustment still owns the VM.
+	if m := r.vms[id]; m != nil && m.instance.UID == uid && m.operation == "sample" {
+		if err := r.waitReadLocked(ctx, m); err != nil {
+			return nil, err
+		}
+	}
+	return r.beginLocked(id, uid, op)
+}
+
+// Read-only API queries and sampling share the monitor. Drop the lock
+// while waiting and revalidate the machine afterwards.
+func (r *Runtime) waitReadLocked(ctx context.Context, m *machine) error {
+	done := m.done
+	r.mu.Unlock()
+	select {
+	case <-ctx.Done():
+	case <-done:
+	}
+	r.mu.Lock()
+	return ctx.Err()
+}
+
+// Only a command that may actually change the guest starts a new settling
+// period. Rejected requests must not suppress a busy guest's growth.
+func (r *Runtime) changing(m *machine) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if m.auto != nil {
+		m.auto.revision++
+		m.auto.stats.State = "paused"
+	}
+}
+
+func (r *Runtime) beginLocked(id, uid, op string) (*machine, error) {
+	m := r.vms[id]
+	if m == nil {
+		return nil, ErrMissing
+	}
+	if r.closed || m.operation != "" || m.instance.UID != uid || m.current().Exited || m.restoreFailures >= maxRestoreFailures {
+		return nil, ErrConflict
+	}
+	m.operation = op
+	m.done = make(chan struct{})
+	return m, nil
+}
+
+func (r *Runtime) end(m *machine) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m.operation = ""
+	close(m.done)
+}
+
+func (r *Runtime) Delete(ctx context.Context, i runtime.Instance) error {
+	r.lifecycle.Lock()
+	defer r.lifecycle.Unlock()
+	r.mu.Lock()
+	m := r.vms[i.ID]
+	if m == nil {
+		r.mu.Unlock()
+		return nil
+	}
+	if i.UID != m.instance.UID || m.operation != "" || !m.current().Exited {
+		r.mu.Unlock()
+		return ErrConflict
+	}
+	// Keep the terminal UID visible until its listeners and node session
+	// are retired. Inventory must never report zero with a live forward.
+	m.operation = "release"
+	r.mu.Unlock()
+	m.stopPressure()
+	m.gw.Close()
+	err := m.running.Close()
+	r.mu.Lock()
+	delete(r.vms, i.ID)
+	r.mu.Unlock()
+	return err
+}
+
+func (r *Runtime) Close() error {
+	r.lifecycle.Lock()
+	defer r.lifecycle.Unlock()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	all := r.vms
+	r.mu.Unlock()
+	var err error
+	for _, m := range all {
+		m.stopPressure()
+		if m.done != nil {
+			<-m.done
+		}
+		m.gw.Close()
+		err = errors.Join(err, m.running.Close())
+	}
+	r.mu.Lock()
+	r.vms = nil
+	r.mu.Unlock()
+	return err
+}
+
+func (r *Runtime) reserve(ctx context.Context, m *machine, reclaim bool) (func(), error) {
+	release, err := r.worker.Reserve(ctx, m.instance, reclaim)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not reserve worker", ErrConflict)
+	}
+	return func() {
+		if err := release(); err != nil {
+			slog.Warn("worker reservation release not confirmed", "worker", m.instance.ID, "error", err)
+		}
+	}, nil
+}
+
+// Register the dispatch under the same mutex as maintenance. A ready status
+// observed before this point cannot authorize a shrink around a new request.
+func (r *Runtime) BeginDispatch(instance runtime.Instance) (func(), bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.vms[instance.ID]
+	if r.closed || m == nil || m.instance.UID != instance.UID {
+		return nil, false
+	}
+	i := m.current()
+	if i.Exited || i.Retire || i.Maintenance || i.Standby || i.Reduced {
+		return nil, false
+	}
+	m.requests++
+	m.dispatchVersion++
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		m.requests--
+		m.dispatchVersion++
+	}, true
+}
