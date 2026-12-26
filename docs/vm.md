@@ -33,6 +33,40 @@ bin/scaletozero --runtime=vm --vm-accel=tcg --max-workers=1 \
 
 Only the variables listed in `--vm-env` reach the guest. Include region and session credentials if required. Use an endpoint reachable from the guest. Its loopback address refers to the guest itself. The test fixture uses `10.0.2.2` to reach a service on the gateway machine. Protect that machine's loopback services from untrusted workloads.
 
+## Waking workers
+
+A submission signals the scheduler after its queue transaction commits. New arrivals, free slots and completed VM operations bring the next check forward. The [event loop](../internal/pool/run.go) batches notifications over 5 ms, reads persistent demand and verifies real capacity before claiming a job. While waiting for capacity or shutdown, it retries from 25 ms up to the smaller of 500 ms and `--interval`. Idle deadlines and regular reconciliation still run without events.
+
+| Mode | Setting | What remains between jobs | Next request |
+| --- | --- | --- | --- |
+| Cold | Default | Controller and durable queue | Boot Linux, start the supervisor and engine, check readiness |
+| Snapshot | `--vm-snapshot-dir=./vm-cache` | Controller, queue and one file-backed image, zero VM processes after idle drain | Restore into a fresh VM, bind and verify |
+| Warm pool | `--vm-warm-pool=1` | One extra ready VM when the limit allows it | Use a ready slot and replenish the reserve |
+| Standby | `--vm-standby-after=15s` | A reduced existing VM until the original idle deadline | Restore capacity on the same VM or start another after zero |
+
+Snapshot restore can supply a warm pool or follow standby once that worker has exited. Positive warm reserves and standby are mutually exclusive. The controller rejects VM settings on other runtimes.
+
+### Snapshot restore
+
+Create the scratch directory with `mkdir -p ./vm-cache`, then add `--vm-snapshot-dir=./vm-cache` before the engine command. Use the same controller and one engine configuration throughout a pool's lifetime. The guest, node and controller must all support the template protocol.
+
+1. **Prepare once.** The first request or warm reserve starts an unassigned VM. PID 1 launches `compute_ctl` and the normal engine. The supervisor can report readiness while refusing all work. The controller requires zero active calls and zero historical admissions. Additional workers needed during capture can cold boot independently.
+2. **Capture.** The [image writer](../internal/vm/snapshot/image.go) pauses QEMU and records a migration stream containing RAM, CPU and devices. It resumes the source and [activates it](../internal/vmruntime/template.go) for the first job. The original pristine image is never updated with user tasks. Image creation adds latency to the first request.
+3. **Reach zero.** Normal drain removes every worker, guest process, node lease and network forward when the reserve is zero. The controller keeps the image in an open, unlinked file in the specified directory. Budget disk space for the guest memory plus device state. The host may cache file pages. Restarting the controller releases the image and the next request builds another one.
+4. **Restore.** Each new worker gets its own UID, node lease, isolated Ethernet segment and gateway. QEMU loads the full stream into a paused guest. Multiple restores have independent file offsets. Each isolated segment can reuse the template's internal MAC and IP. This path does not transfer connections from a previous job.
+5. **Activate.** The [guest agent](../internal/vm/guest/activation.go) sets the wall clock and asks [the supervisor](../internal/supervisor/template.go) to bind a fresh worker ID. A lost reply can be retried with the same ID. The controller checks the new ID, readiness, empty activity and measured capacity before notifying the pool. Jobs stay queued throughout.
+6. **Recover.** An incompatible launch, failed stream or failed activation retires the failed attempt to create a VM. The controller bypasses the template and starts fresh workers for the remaining controller lifetime. Queued jobs retain their attempt budget. Scratch space is released after in-flight image users finish.
+
+**Engine requirements.** Choose an engine whose initialized state can be cloned. At readiness it must have no task-specific state, exclusive leases, outstanding external requests, unique process registrations or long-lived external connections required for correctness. Engines should establish external sessions on demand. The snapshot includes the initialized process environment and memory. Use cold boots or the warm reserve for engines that require fresh startup on every worker. There is no engine-specific checkpoint API, lazy RAM paging or durable job checkpoint.
+
+Inspect `GET /v1/vms`. The `startup` field is `cold`, `template`, `snapshot` or `fallback`. The operation is `boot` during the initial cold probe and `prepare` during image preparation or restore. A successful template activation includes `snapshot_bytes`. See the [measurements and reproducer](testing.md#wake-latency).
+
+### Warm pool
+
+Set `--vm-warm-pool=1 --max-workers=2` to keep one spare. The pool starts it even with an empty queue. A ready spare runs the configured engine with a worker identity but has no task. The dispatcher fills free slots on busy workers first. On an arrival it can take the spare immediately and start another within the hard worker limit. After demand subsides, excess workers drain back to the reserve. The limit includes booting, active and draining VMs. Full occupancy or partially filled workers can temporarily leave fewer spares than requested.
+
+For true scale-to-zero use the default `--vm-warm-pool=0`. A snapshot avoids a live reserve while reusing engine initialization.
+
 ## Active VM resizing
 
 Enable this loop only for `--runtime=vm`. It is off by default. The pool independently chooses the number of workers from queued and running jobs. The [active policy](../internal/scaling/pressure/policy.go) chooses the capacity of each busy VM. A quiet CPU during an object read never makes that task idle.

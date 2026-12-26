@@ -22,6 +22,7 @@ import (
 type vmFlags struct {
 	local             node.Local
 	hosts, env, ports string
+	snapshotDir       string
 	cpus              int
 	memory            int64
 	idle              vmruntime.Size
@@ -44,6 +45,7 @@ func (v *vmFlags) bind(f *flag.FlagSet, dir string) {
 	f.DurationVar(&v.pressure.Interval, "vm-pressure-interval", 2*time.Second, "guest resource sampling interval")
 	f.DurationVar(&v.pressure.DownAfter, "vm-scale-down-after", time.Minute, "continuous low pressure required before a reduction")
 	f.DurationVar(&v.pressure.Cooldown, "vm-resize-cooldown", 30*time.Second, "settling time after an adjustment")
+	f.StringVar(&v.snapshotDir, "vm-snapshot-dir", "", "existing directory for a reusable worker snapshot (off by default)")
 	f.StringVar(&v.hosts, "vm-hosts", "", "remote VM host registry JSON (default: local QEMU)")
 	f.StringVar(&v.env, "vm-env", "", "comma-separated names of engine environment variables to forward")
 	f.StringVar(&v.ports, "vm-ports", "", "extra guest TCP ports to expose on controller loopback")
@@ -76,7 +78,7 @@ func (v vmFlags) validateOptions(flags *flag.FlagSet, backend string, standbyAft
 
 func (c config) virtualMachines() (*vmruntime.Runtime, error) {
 	v := c.vm
-	cfg := vmruntime.Config{QEMU: v.local.QEMU, Token: c.workerToken, Args: c.workerArgs(":9090"),
+	cfg := vmruntime.Config{SnapshotDir: v.snapshotDir, QEMU: v.local.QEMU, Token: c.workerToken, Args: c.workerArgs(":9090"),
 		CPUs: v.cpus, MemoryMiB: v.memory, Hosts: map[string]node.Host{}}
 	if v.auto {
 		cfg.Pressure = &v.pressure

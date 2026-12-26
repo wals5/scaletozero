@@ -19,6 +19,7 @@ import (
 	"github.com/wals5/scaletozero/internal/vm/network"
 	"github.com/wals5/scaletozero/internal/vm/node"
 	"github.com/wals5/scaletozero/internal/vm/qmp"
+	"github.com/wals5/scaletozero/internal/vm/snapshot"
 	"github.com/wals5/scaletozero/internal/workerclient"
 )
 
@@ -29,17 +30,18 @@ var (
 )
 
 type Config struct {
-	Hosts     map[string]node.Host
-	Initial   string
-	Fallbacks []string
-	QEMU      string
-	Token     string
-	Args, Env []string
-	Ports     []int
-	CPUs      int
-	MemoryMiB int64
-	IdleSize  Size             // zero disables automatic standby
-	Pressure  *pressure.Policy // nil disables active resizing
+	Hosts       map[string]node.Host
+	Initial     string
+	Fallbacks   []string
+	QEMU        string
+	Token       string
+	Args, Env   []string
+	Ports       []int
+	CPUs        int
+	MemoryMiB   int64
+	SnapshotDir string           // optional scratch directory for one unassigned worker image
+	IdleSize    Size             // zero disables automatic standby
+	Pressure    *pressure.Policy // nil disables active resizing
 }
 
 type Runtime struct {
@@ -49,6 +51,8 @@ type Runtime struct {
 	mu        sync.Mutex
 	vms       map[string]*machine
 	closed    bool
+	template  *template
+	changes   chan struct{}
 }
 
 var _ runtime.Runtime = (*Runtime)(nil)
@@ -58,6 +62,9 @@ type machine struct {
 	spec            node.Spec
 	gw              *network.Gateway
 	host            string
+	startup         string
+	snapshotBytes   int64
+	cancelBoot      context.CancelFunc
 	operation       string
 	standby         bool
 	reduced         bool
@@ -109,14 +116,22 @@ func New(cfg Config) (*Runtime, error) {
 		}
 		seen[port] = true
 	}
-	return &Runtime{config: cfg, worker: workerclient.New(cfg.Token, time.Minute), vms: make(map[string]*machine)}, nil
+	r := &Runtime{changes: make(chan struct{}, 1), config: cfg, worker: workerclient.New(cfg.Token, time.Minute), vms: make(map[string]*machine)}
+	if cfg.SnapshotDir != "" {
+		image, err := snapshot.New(cfg.SnapshotDir)
+		if err != nil {
+			return nil, err
+		}
+		r.template = &template{image: image}
+	}
+	return r, nil
 }
 
 func monitor(m node.Machine) *qmp.Client {
 	return qmp.New(func(ctx context.Context) (net.Conn, error) { return m.Dial(ctx, node.QMP) })
 }
 
-func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, error) {
+func (r *Runtime) Create(parent context.Context, id string) (runtime.Instance, error) {
 	r.lifecycle.Lock()
 	defer r.lifecycle.Unlock()
 	if r.closed {
@@ -131,7 +146,7 @@ func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, erro
 		return m.current(), nil
 	}
 	r.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	cfg := r.config
 	gw, err := network.Open(ctx, cfg.QEMU, cfg.Ports)
@@ -143,20 +158,37 @@ func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, erro
 		MAC:   fmt.Sprintf("02:%s:%s:%s:%s:%s", uid[:2], uid[2:4], uid[4:6], uid[6:8], uid[8:10]),
 		Guest: guest.Config{ID: id, Token: cfg.Token, Args: cfg.Args, Env: cfg.Env},
 	}
+	r.mu.Lock()
+	startup := r.template.plan(&spec)
+	r.mu.Unlock()
 	host, vm, err := cfg.place(ctx, spec, gw)
 	if err != nil {
+		if startup == buildTemplate || startup == restoreTemplate {
+			r.mu.Lock()
+			// A rejected or timed-out template launch can still succeed
+			// with a cold boot. Only a caller cancellation is inconclusive.
+			if parent.Err() == nil {
+				r.template.disabled = true
+				slog.Warn("template placement failed, switching to cold boot", "startup", startup, "error", err)
+			} else if startup == buildTemplate {
+				r.template.id = ""
+			}
+			r.template.release()
+			r.mu.Unlock()
+		}
 		gw.Close()
 		return runtime.Instance{}, err
 	}
 	i := runtime.Instance{ID: id, UID: uid, URL: "http://" + gw.Address(network.Control)}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	m := &machine{instance: i, spec: spec, gw: gw, host: host, running: vm}
+	m := &machine{instance: i, spec: spec, gw: gw, host: host, running: vm, startup: startup}
 	r.vms[id] = m
+	r.prepareLocked(m)
 	if cfg.Pressure != nil {
 		r.startPressure(m, *cfg.Pressure)
 	}
-	return i, nil
+	return m.current(), nil
 }
 
 // place tries only explicitly allowed boot hosts. Reserve part of the
@@ -209,7 +241,7 @@ func (m *machine) current() runtime.Instance {
 	i.Retire = m.restoreFailures >= maxRestoreFailures
 	i.Reduced = m.reduced
 	i.Standby = m.standby || m.operation == "reclaim" || m.operation == "restore"
-	i.Maintenance = m.operation == "migrate" || m.operation == "resize" || m.operation == "adjust"
+	i.Maintenance = m.operation == "boot" || m.operation == "prepare" || m.operation == "migrate" || m.operation == "resize" || m.operation == "adjust"
 	select {
 	case <-m.gw.Done():
 		i.Exited = true
@@ -229,17 +261,19 @@ func (r *Runtime) List(ctx context.Context) ([]runtime.Instance, error) {
 }
 
 type Info struct {
-	ID           string          `json:"id"`
-	UID          string          `json:"uid"`
-	Host         string          `json:"host"`
-	Pressure     *PressureStatus `json:"pressure,omitempty"`
-	Operation    string          `json:"operation,omitempty"`
-	Standby      bool            `json:"standby"`
-	Retiring     bool            `json:"retiring,omitempty"`
-	Exited       bool            `json:"exited"`
-	MaxCPUs      int             `json:"max_cpus"`
-	MaxMemoryMiB int64           `json:"max_memory_mib"`
-	Forwards     map[int]string  `json:"forwards,omitempty"`
+	Startup       string          `json:"startup"`
+	SnapshotBytes int64           `json:"snapshot_bytes,omitempty"`
+	ID            string          `json:"id"`
+	UID           string          `json:"uid"`
+	Host          string          `json:"host"`
+	Pressure      *PressureStatus `json:"pressure,omitempty"`
+	Operation     string          `json:"operation,omitempty"`
+	Standby       bool            `json:"standby"`
+	Retiring      bool            `json:"retiring,omitempty"`
+	Exited        bool            `json:"exited"`
+	MaxCPUs       int             `json:"max_cpus"`
+	MaxMemoryMiB  int64           `json:"max_memory_mib"`
+	Forwards      map[int]string  `json:"forwards,omitempty"`
 }
 
 func (r *Runtime) Inventory() []Info {
@@ -248,7 +282,7 @@ func (r *Runtime) Inventory() []Info {
 	out := make([]Info, 0, len(r.vms))
 	for _, m := range r.vms {
 		i := m.current()
-		info := Info{ID: i.ID, UID: i.UID, Host: m.host, Operation: m.operation, Standby: i.Standby, Retiring: i.Retire, Exited: i.Exited,
+		info := Info{ID: i.ID, UID: i.UID, Host: m.host, Startup: m.startup, SnapshotBytes: m.snapshotBytes, Operation: m.operation, Standby: i.Standby, Retiring: i.Retire, Exited: i.Exited,
 			MaxCPUs: m.spec.CPUs, MaxMemoryMiB: m.spec.MemoryMiB, Forwards: map[int]string{}}
 		if m.auto != nil {
 			stats := m.auto.stats
@@ -273,7 +307,7 @@ func (r *Runtime) begin(ctx context.Context, id, uid, op string) (*machine, erro
 	defer r.mu.Unlock()
 	// Let read-only sampling finish instead of returning intermittent
 	// conflicts to API clients. An actual adjustment still owns the VM.
-	if m := r.vms[id]; m != nil && m.instance.UID == uid && m.operation == "sample" {
+	if m := r.vms[id]; m != nil && m.instance.UID == uid && (m.operation == "sample" || m.operation == "boot") {
 		if err := r.waitReadLocked(ctx, m); err != nil {
 			return nil, err
 		}
@@ -318,11 +352,22 @@ func (r *Runtime) beginLocked(id, uid, op string) (*machine, error) {
 	return m, nil
 }
 
+func (r *Runtime) Changes() <-chan struct{} { return r.changes }
+
 func (r *Runtime) end(m *machine) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	op := m.operation
 	m.operation = ""
 	close(m.done)
+	// Reading metrics and inspecting resources must not create feedback.
+	switch op {
+	case "boot", "prepare", "restore", "reclaim", "migrate", "adjust", "resize":
+		select {
+		case r.changes <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (r *Runtime) Delete(ctx context.Context, i runtime.Instance) error {
@@ -361,6 +406,11 @@ func (r *Runtime) Close() error {
 	}
 	r.closed = true
 	all := r.vms
+	for _, m := range all {
+		if m.cancelBoot != nil {
+			m.cancelBoot()
+		}
+	}
 	r.mu.Unlock()
 	var err error
 	for _, m := range all {
@@ -370,6 +420,9 @@ func (r *Runtime) Close() error {
 		}
 		m.gw.Close()
 		err = errors.Join(err, m.running.Close())
+	}
+	if r.template != nil && r.template.image != nil {
+		err = errors.Join(err, r.template.image.Close())
 	}
 	r.mu.Lock()
 	r.vms = nil

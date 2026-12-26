@@ -85,7 +85,7 @@ func setup(t *testing.T, maxWorkers, slots int) *fixture {
 }
 func (f *fixture) tick(seconds int) {
 	f.t.Helper()
-	if err := f.step(f.ctx, time.Unix(int64(seconds), 0)); err != nil {
+	if _, err := f.step(f.ctx, time.Unix(int64(seconds), 0)); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -184,6 +184,54 @@ func TestArrivalDuringDrainAndDelayedRemoval(t *testing.T) {
 	}
 }
 
+type terminatingWorkers struct {
+	*fakeWorkers
+	probes int
+}
+
+func (w *terminatingWorkers) Status(ctx context.Context, i runtime.Instance) (protocol.Status, error) {
+	w.probes++
+	return w.fakeWorkers.Status(ctx, i)
+}
+
+func (w *terminatingWorkers) Terminate(context.Context, runtime.Instance) error {
+	w.stops++
+	if w.stops == 1 {
+		return errors.New("lost termination response")
+	}
+	return nil
+}
+
+func TestConfirmedTerminationWaitsOnlyForRuntime(t *testing.T) {
+	f := setup(t, 1, 1)
+	ctl := &terminatingWorkers{fakeWorkers: f.ctl}
+	f.client = ctl
+	f.rt.Create(f.ctx, "old")
+	f.tick(0)
+	f.tick(60)
+	f.tick(61)
+	if ctl.probes != 3 || ctl.drains != 2 || ctl.stops != 2 {
+		t.Fatal("unconfirmed termination was not retried", ctl.probes, ctl.drains, ctl.stops)
+	}
+	f.enqueue("next")
+	f.tick(62)
+	f.tick(63)
+	if ctl.probes != 3 || ctl.drains != 2 || ctl.stops != 2 || f.job("next").Attempts != 0 {
+		t.Fatal("contacted an acknowledged worker", ctl.probes, ctl.drains, ctl.stops)
+	}
+	f.rt.items[0].Exited = true
+	f.tick(64)
+	if len(f.rt.deleted) != 1 || len(f.rt.created) != 1 {
+		t.Fatal("lost runtime cleanup or released the worker slot early")
+	}
+	f.rt.items = nil
+	f.tick(65)
+	f.tick(66)
+	if j := f.job("next"); j.State != jobs.Running || j.Worker == "old" || ctl.probes != 4 {
+		t.Fatal("new UID did not receive work", j)
+	}
+}
+
 func TestAmbiguousCreateAndSlowStartup(t *testing.T) {
 	f := setup(t, 2, 1)
 	f.enqueue("a")
@@ -277,20 +325,16 @@ func TestLostWorkerCancelsCallAndRetriesNewAttempt(t *testing.T) {
 
 func TestRunCommitsAndStops(t *testing.T) {
 	f := setup(t, 1, 1)
-	f.interval = time.Millisecond
 	f.enqueue("test")
+	// A recovered queue has durable work but no live submission notice.
+	select {
+	case <-f.store.Submitted():
+	default:
+		t.Fatal("missing submission notice")
+	}
 	f.ctl.release <- nil
-	ctx, cancel := context.WithTimeout(f.ctx, 2*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- f.Run(ctx) }()
-	for f.job("test").State != jobs.Succeeded && ctx.Err() == nil {
-		time.Sleep(time.Millisecond)
-	}
-	cancel()
-	if err := <-done; err != nil || f.job("test").State != jobs.Succeeded {
-		t.Fatal(err)
-	}
+	f.runLongInterval()
+	f.await(func() bool { return f.job("test").State == jobs.Succeeded })
 }
 
 func TestMaintenanceDoesNotDrainOrClaim(t *testing.T) {

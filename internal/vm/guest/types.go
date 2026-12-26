@@ -3,10 +3,17 @@ package guest
 
 // Config is passed through QEMU fw_cfg. It contains secrets and must not be logged.
 type Config struct {
-	ID    string   `json:"id"`
-	Token string   `json:"token"`
-	Args  []string `json:"args"`
-	Env   []string `json:"env"`
+	Template bool     `json:"template,omitempty"`
+	ID       string   `json:"id"`
+	Token    string   `json:"token"`
+	Args     []string `json:"args"`
+	Env      []string `json:"env"`
+}
+
+// Activation assigns a restored template to a single worker.
+type Activation struct {
+	ID       string `json:"id"`
+	UnixNano int64  `json:"unix_nano"`
 }
 
 // Resources reports online CPUs and reclaimable memory as seen by Linux.

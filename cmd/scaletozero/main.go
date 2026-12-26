@@ -51,14 +51,14 @@ func serve(ctx context.Context, c config, ln net.Listener) (err error) {
 	if err != nil {
 		return err
 	}
+	if closer, ok := rt.(io.Closer); ok {
+		defer func() { err = errors.Join(err, closer.Close()) }()
+	}
 	store, err := jobs.Open(c.db, c.maxAttempts)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, store.Close()) }()
-	if closer, ok := rt.(io.Closer); ok {
-		defer func() { err = errors.Join(err, closer.Close()) }()
-	}
 	// Allow compute_ctl time for the readiness check and the result response.
 	workers := workerclient.New(c.workerToken, c.workTimeout+10*time.Second)
 	controller, err := pool.New(store, rt, workers, c.policy, c.interval)

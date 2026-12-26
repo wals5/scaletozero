@@ -1,16 +1,18 @@
 # ScaleToZero
 
-**Run stateless batch engines on demand.** A durable job queue wakes a pool of local processes, Kubernetes Pods or Linux virtual machines. Each worker runs `compute_ctl`, which launches an engine, verifies readiness and tracks every task until completion. The engine reads and writes objects directly. The last worker exits after a continuous idle interval. VMs can adjust CPU and memory while a task runs, enter standby between tasks and move between hosts with existing TCP connections.
+**Run stateless batch engines on demand.** A durable job queue wakes a pool of local processes, Kubernetes Pods or Linux virtual machines. Each worker runs `compute_ctl`, which launches an engine, verifies readiness and tracks every task until completion. The engine reads and writes objects directly. A queue commit wakes the scheduler even at zero workers. VMs can restore a ready engine from a snapshot, change CPU and memory during a task and migrate with existing TCP connections. By default, the last worker exits after a continuous idle interval.
 
-[![A job wakes a worker. The supervisor launches its engine and forwards task descriptors. The engine accesses storage directly. Guest pressure guides live sizing. The dispatcher commits one result and the controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
+[![A job wakes a worker. The supervisor launches its engine and forwards task descriptors. The engine accesses storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits one result and the controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
 
-[Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [VM networking and migration](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md)
+[Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md)
 
 ## What sets it apart
 
 | Capability | How it works |
 | --- | --- |
-| **Wake from zero** | The API, queue and reconciler share one controller process. Submitting a job works even when every engine and supervisor has exited. |
+| **Wake on demand** | A committed submission signals the scheduler. Completion and VM readiness release waiting work without waiting for the next regular poll. |
+| **Restore a ready engine from zero** | Capture one unassigned Linux VM before its first task. Reuse its initialized engine with a new worker identity and gateway. The controller retains the file while all VMs are gone. |
+| **Keep a warm reserve** | For latency-sensitive pools, keep extra ready VMs and replenish them as work arrives. This costs idle capacity and is off by default. |
 | **One scaling policy across engines** | The controller sees queue depth, active leases, worker readiness and available slots. Engine code lives behind a small HTTP contract. |
 | **Adapt a running VM** | Linux counters and QEMU report pressure across the guest. Add a CPU for sustained load, restore RAM quickly under pressure and require a quiet window before each reduction. Engines need no metrics adapter. |
 | **Safe scale-in** | A blocked read still counts as active work. A lost activity sample resets the idle interval. The supervisor fences new work before it confirms drain. |
@@ -73,7 +75,11 @@ Use `make vm` to build the controller, node daemon, minimal x86-64 Linux kernel 
 | --- | --- | --- |
 | `--runtime=local` | One supervisor process per worker | Automatic worker count and scale-to-zero |
 | `--runtime=kubernetes` | One standalone Pod per worker | Automatic worker count, fixed Pod limits and UID-checked removal |
-| `--runtime=vm` | One QEMU guest per worker, locally or through mTLS node agents | Automatic worker count, optional active resizing and standby, explicit live migration |
+| `--runtime=vm` | One QEMU guest per worker, locally or through mTLS node agents | Snapshots, a warm reserve, active resizing, standby and live migration |
+
+**Choose how a VM wakes.** The default is a cold boot. To keep zero idle VMs and reuse an initialized engine, pass `--vm-snapshot-dir=/existing/scratch/directory`. The controller builds its template on first use. Check [engine compatibility](docs/vm.md#snapshot-restore) before enabling it. To keep one spare VM running, set `--vm-warm-pool=1` within the worker limit. A positive reserve prevents scale-to-zero.
+
+In a [five-trial QEMU TCG run](docs/testing.md#wake-latency), median time from submitting a job at zero VMs to the engine's first object read fell from **3.45 s cold to 1.13 s restored**. Both groups used the same engine and the default reconciliation interval. Run `make vm-bench` to measure your host.
 
 For long-running jobs, add the following flags before the engine command to enable [active VM resizing](docs/vm.md#active-vm-resizing). A worker starts at its ceiling. These settings let it shrink from 4 CPUs and 2 GiB to a floor of 1 CPU and 1 GiB when the workload permits.
 
@@ -99,7 +105,7 @@ The API binds to `127.0.0.1:7070` by default. Set `STZ_API_TOKEN` to require `Au
 | `POST /v1/jobs` with `{"id":"hello","input":"inputs/hello.txt"}` | 202 after commit, 200 for a matching replay, 409 if the same ID names another input, 400 for invalid descriptors |
 | `GET /v1/jobs/{id}` | Job state, attempt count, worker and attempt IDs when assigned, and the published `result` or failure reason |
 | `GET /v1/pool` | Last observation with `queued`, `running`, `target`, total `workers`, `ready`, `standby`, `draining`, `unavailable` and `observed_at` |
-| `GET /v1/vms` (VM runtime) | Worker UID, host, ceiling, operation, standby and optional active pressure measurements and decisions |
+| `GET /v1/vms` (VM runtime) | Worker UID, host, startup path, snapshot size when used, ceiling, operation, standby and optional pressure measurements |
 | `GET /healthz` | 200 when the HTTP server is running |
 
 Job IDs match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Submit a relative key under `inputs/` in the configured bucket. The [wire types and validation](internal/protocol) define the permitted characters. Descriptors are limited to 64 KiB. Jobs move from `queued` to `running` and then to `succeeded`, `failed` or back to `queued` for a retry.
@@ -135,15 +141,15 @@ Every assignment must pass through `compute_ctl`. A request that only starts bac
 
 ### 1. Observe demand outside the worker
 
-[The API](internal/api) commits the submission to a [bbolt FIFO](internal/jobs) before acknowledging it. One controller holds the database lock. This queue stays online at zero. Keep its volume on a filesystem that supports file locks and durable writes.
+[The API](internal/api) commits the submission to a [bbolt FIFO](internal/jobs) before acknowledging it. A new commit sends a nonblocking wake signal. The [scheduler](internal/pool/run.go) combines bursts for up to 5 ms and reads the queue again. A startup scan and periodic reconciliation recover missed notifications. One controller holds the database lock. This queue stays online at zero. Keep its volume on a filesystem that supports file locks and durable writes.
 
 ### 2. Choose a target and reserve capacity
 
-[The policy](internal/scaling) computes `min(maxWorkers, ceil((queued + running) / slots))`. With seven waiting tasks, three active leases and two slots per worker, the unconstrained target is five. Starting workers reserve capacity. After a minute without readiness, a worker with no local claims no longer satisfies demand. It still counts against the hard limit until its runtime UID disappears.
+[The policy](internal/scaling) computes `min(maxWorkers, ceil((queued + running) / slots) + warmWorkers)`. With seven waiting tasks, three active leases and two slots per worker, the target before applying the cap is five with no reserve or six with one spare. Starting workers reserve capacity. After a minute without readiness, a worker with no local claims no longer satisfies demand. It still counts against the hard limit until its runtime UID disappears.
 
 ### 3. Start a worker
 
-[The pool](internal/pool) reconciles inventory through [three runtime operations](internal/runtime/runtime.go) for listing, creating and deleting workers. A retried create uses the same instance ID. The [local runtime](internal/localruntime) starts a process and tracks its exit. The [Kubernetes runtime](internal/kuberuntime) starts a standalone Pod with `restartPolicy: Never`, a fixed CPU and memory allocation and `/compute_ctl` as PID 1. The [VM runtime](internal/vmruntime) uses a [node agent](cmd/vm-node) or a local QEMU process. Inside Linux, [PID 1](cmd/vm-init) sets up the virtual NIC and starts `compute_ctl` as an unprivileged process.
+[The pool](internal/pool) reconciles inventory through [three runtime operations](internal/runtime/runtime.go) for listing, creating and deleting workers. A retried create uses the same instance ID. The [local runtime](internal/localruntime) starts a process and tracks its exit. The [Kubernetes runtime](internal/kuberuntime) starts a standalone Pod with `restartPolicy: Never`, a fixed CPU and memory allocation and `/compute_ctl` as PID 1. The [VM runtime](internal/vmruntime) uses a [node agent](cmd/vm-node) or a local QEMU process. On cold boot, [Linux PID 1](cmd/vm-init) configures networking and starts `compute_ctl`. On [snapshot restore](internal/vmruntime/template.go) the guest resumes before admission, updates its wall clock and binds both control endpoints to the new worker ID. The scheduler verifies identity and capacity before making a claim.
 
 ### 4. Launch and supervise the engine
 
@@ -163,11 +169,11 @@ With `--vm-auto-resize`, a [per-VM sampler](internal/vmruntime/pressure.go) comb
 
 [Standby](internal/vmruntime/standby.go) is an optional runtime capability. After dispatch to full-size workers, any remaining queue can wake just enough reduced workers to cover the missing slots. The pool waits for a new inventory sample showing full capacity. A VM reduced during active work follows the same restore rule even with standby disabled. Both sizes count toward the hard worker limit. Resize and migration run outside the scheduling loop.
 
-Defaults are four workers, one slot per worker, a one-second poll, a one-minute idle interval, three attempts and a 30-minute engine timeout. Run `bin/scaletozero --help` for all settings.
+Defaults are four workers, zero warm spares, one slot per worker, a one-second reconciliation interval, a one-minute idle interval, three attempts and a 30-minute engine timeout. Run `bin/scaletozero --help` for all settings.
 
 ### 7. Drain, stop and wake again
 
-An idle candidate needs fresh activity of zero, no outstanding claim and an empty queue for the configured interval. The controller stops assigning work, then calls `POST /drain`. A 204 permits `POST /terminate`, which checks the gate again before signaling the engine. Busy or unknown activity blocks automatic shutdown. The runtime confirms exit, then removes the worker with an identity check. Newly arrived jobs stay queued through irreversible stops.
+An idle candidate needs fresh activity of zero, no outstanding claim and an empty queue for the configured interval. The controller stops assigning work, then calls `POST /drain`. A 204 permits `POST /terminate`, which checks the gate again before signaling the engine. Busy or unknown activity blocks automatic shutdown. Once termination is acknowledged the controller watches runtime inventory for exit and removes the worker with an identity check. Newly arrived jobs stay queued through irreversible stops.
 
 ## Validation
 

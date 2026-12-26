@@ -143,3 +143,34 @@ func TestConcurrentIdempotentSubmit(t *testing.T) {
 		t.Fatal(c, err)
 	}
 }
+
+func TestSubmittedCoalescesOnlyNewJobs(t *testing.T) {
+	s := openTest(t, filepath.Join(t.TempDir(), "db"))
+	submit(t, s, "first")
+	submit(t, s, "second")
+	select {
+	case <-s.Submitted():
+		if c, err := s.Counts(); err != nil || c.Queued != 2 {
+			t.Fatal("wake without durable jobs", c, err)
+		}
+	default:
+		t.Fatal("missing submission notice")
+	}
+	if _, created, err := s.Submit("first", "inputs/data"); err != nil || created {
+		t.Fatal(created, err)
+	}
+	if _, _, err := s.Submit("second", "inputs/other"); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Submit("third", "inputs/data"); err == nil {
+		t.Fatal("commit on closed store")
+	}
+	select {
+	case <-s.Submitted():
+		t.Fatal("duplicate or failed submission left an extra notice")
+	default:
+	}
+}

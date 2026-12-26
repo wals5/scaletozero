@@ -18,6 +18,7 @@ import (
 func main() {
 	var cfg supervisor.Config
 	flag.StringVar(&cfg.Listen, "listen", "127.0.0.1:0", "worker management address")
+	flag.BoolVar(&cfg.Template, "template", false, "wait for the guest agent to assign this worker")
 	flag.StringVar(&cfg.ID, "id", "", "unique worker instance ID (required)")
 	flag.IntVar(&cfg.Slots, "slots", 1, "maximum simultaneous engine calls")
 	flag.StringVar(&cfg.EngineAddr, "engine-addr", "127.0.0.1:0", "engine loopback address exported as STZ_ENGINE_ADDR")

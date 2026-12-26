@@ -21,10 +21,17 @@ type agent struct {
 	id, token       string
 	cpuDir, procDir string
 	mu              sync.Mutex
+	// Keep the ID stable throughout a resources request, including hotplug.
+	identity sync.RWMutex
+	template *template
 }
 
 func NewHandler(config Config) http.Handler {
-	return &agent{id: config.ID, token: config.Token, cpuDir: "/sys/devices/system/cpu", procDir: "/proc"}
+	a := &agent{id: config.ID, token: config.Token, cpuDir: "/sys/devices/system/cpu", procDir: "/proc"}
+	if config.Template {
+		a.template = &template{id: config.ID, setClock: setClock, endpoint: "http://127.0.0.1:9090/bind"}
+	}
+	return a
 }
 
 func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -33,12 +40,22 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if r.URL.Path == "/activate" {
+		a.activate(w, r)
+		return
+	}
+	a.identity.RLock()
+	defer a.identity.RUnlock()
 	if a.id == "" || len(r.Header.Values(protocol.WorkerIDHeader)) != 1 || r.Header.Get(protocol.WorkerIDHeader) != a.id {
 		http.Error(w, "worker identity mismatch", http.StatusConflict)
 		return
 	}
 	if r.URL.Path != "/resources" {
 		http.NotFound(w, r)
+		return
+	}
+	if t := a.template; t != nil && a.id == t.id && (r.Method != http.MethodGet || t.pending != "") {
+		http.Error(w, "template not activated", http.StatusConflict)
 		return
 	}
 	var desired struct {

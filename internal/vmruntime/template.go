@@ -1,0 +1,230 @@
+package vmruntime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/runtime"
+	"github.com/wals5/scaletozero/internal/vm/guest"
+	"github.com/wals5/scaletozero/internal/vm/network"
+	"github.com/wals5/scaletozero/internal/vm/node"
+	"github.com/wals5/scaletozero/internal/vm/snapshot"
+)
+
+const (
+	coldBoot        = "cold"
+	buildTemplate   = "template"
+	restoreTemplate = "snapshot"
+	coldFallback    = "fallback"
+)
+
+// The controller owns one immutable image for this exact pool configuration.
+// Runtime.mu guards publication. Only the first guest writes the image.
+// Concurrent demand during capture gets ordinary cold workers.
+type template struct {
+	image           *snapshot.Image
+	id, mac         string
+	ready, disabled bool
+	users           int // scheduled or in-flight captures and restores
+}
+
+func (t *template) plan(spec *node.Spec) string {
+	switch {
+	case t == nil:
+		return coldBoot
+	case t.disabled:
+		return coldFallback
+	case t.ready:
+		spec.Incoming = true
+		spec.MAC = t.mac // each clone has a separate Ethernet segment
+	case t.id != "":
+		return coldBoot
+	default:
+		t.id, t.mac = protocol.NewID(), spec.MAC
+	}
+	t.users++
+	spec.Guest.Template = true
+	spec.Guest.ID = t.id
+	if spec.Incoming {
+		return restoreTemplate
+	}
+	return buildTemplate
+}
+
+// When a stream fails, new boots bypass the image. Let any concurrent
+// readers finish before returning all scratch space to the filesystem.
+func (t *template) release() {
+	t.users--
+	if t.disabled && t.users == 0 {
+		if err := t.image.Close(); err != nil {
+			slog.Warn("release VM template", "error", err)
+		}
+		t.image = nil
+	}
+}
+
+// A starting VM consumes a hard slot. Do not block scheduling on guest boot
+// or a large state stream. No claim or other maintenance is allowed until both
+// the supervisor and the CPU agent have acknowledged the new identity.
+func (r *Runtime) prepareLocked(m *machine) {
+	// Cold guests cannot answer HTTP until Linux brings up the NIC. Keep
+	// their initial probe out of the pool loop. If startup takes longer
+	// than this optimization window, hand it back to ordinary observation.
+	timeout := 90 * time.Second
+	m.operation = "prepare"
+	cold := m.startup == coldBoot || m.startup == coldFallback
+	if cold {
+		m.operation = "boot"
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	m.cancelBoot = cancel
+	// Terminal link loss must also interrupt a blocked image transfer.
+	go func() {
+		select {
+		case <-m.gw.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	m.done = make(chan struct{})
+	go func() {
+		defer cancel()
+		defer r.end(m)
+		if cold {
+			_ = r.waitReady(ctx, m.instance, m.gw.Done(), coldGuest)
+			return
+		}
+		err := r.prepare(ctx, m)
+		r.mu.Lock()
+		if err != nil {
+			r.template.disabled = true
+		} else {
+			r.template.ready = true
+			m.snapshotBytes = r.template.image.Bytes()
+		}
+		r.template.release()
+		r.mu.Unlock()
+		if err != nil {
+			slog.Warn("VM template unavailable, switching to cold boot", "worker", m.instance.ID, "startup", m.startup, "error", err)
+			// Retire the failed network as well as the guest. Another claim
+			// must never inherit a half-restored machine or its port forwards.
+			m.gw.Close()
+			return
+		}
+		slog.Info("VM activated", "worker", m.instance.ID, "startup", m.startup, "snapshot_bytes", m.snapshotBytes)
+	}()
+}
+
+func (r *Runtime) prepare(ctx context.Context, m *machine) error {
+	c := monitor(m.running)
+	t := r.template
+	if m.startup == buildTemplate {
+		unbound := m.instance
+		unbound.ID = t.id
+		if err := r.waitReady(ctx, unbound, m.gw.Done(), unassignedGuest); err != nil {
+			return fmt.Errorf("template readiness: %w", err)
+		}
+		if err := t.image.Capture(ctx, m.running, c); err != nil {
+			return fmt.Errorf("capture: %w", err)
+		}
+	} else if err := t.image.Restore(ctx, m.running, c); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	if err := m.activate(ctx, t.id); err != nil {
+		return fmt.Errorf("activate: %w", err)
+	}
+	if err := r.waitReady(ctx, m.instance, m.gw.Done(), activatedGuest); err != nil {
+		return fmt.Errorf("activated worker readiness: %w", err)
+	}
+	res, err := resources(ctx, m, c)
+	if err != nil {
+		return err
+	}
+	if res.Size != (Size{m.spec.CPUs, m.spec.MemoryMiB}) {
+		return errors.New("unexpected template capacity")
+	}
+	return nil
+}
+
+type readinessStage uint8
+
+const (
+	coldGuest readinessStage = iota
+	unassignedGuest
+	activatedGuest
+)
+
+func (r *Runtime) waitReady(ctx context.Context, i runtime.Instance, exited <-chan struct{}, stage readinessStage) error {
+	// Before the NIC is up a forwarded connection can stall. Activation
+	// already proved reachability, so allow a full engine probe immediately.
+	var quickUntil time.Time
+	if stage != activatedGuest {
+		quickUntil = time.Now().Add(4 * time.Second)
+	}
+	blocked := stage == unassignedGuest
+	return poll(ctx, func() (bool, error) {
+		select {
+		case <-exited:
+			return false, errors.New("VM exited")
+		default:
+		}
+		budget := 5 * time.Second
+		if time.Now().Before(quickUntil) {
+			budget = 500 * time.Millisecond
+		}
+		probe, stop := context.WithTimeout(ctx, budget)
+		defer stop()
+		s, err := r.worker.Status(probe, i)
+		if err != nil {
+			return false, nil
+		}
+		if s.Phase == protocol.Starting {
+			quickUntil = time.Time{}
+			return false, nil
+		}
+		if s.Phase != protocol.Ready || s.Active == nil || *s.Active != 0 || s.Admissions != 0 || s.AdmissionBlocked != blocked {
+			return false, errors.New("expected a pristine worker with the requested admission state")
+		}
+		return true, nil
+	})
+}
+
+func (m *machine) activate(ctx context.Context, templateID string) error {
+	client := http.Client{Timeout: 2 * time.Second}
+	return poll(ctx, func() (bool, error) {
+		data, err := json.Marshal(guest.Activation{ID: m.instance.ID, UnixNano: time.Now().UnixNano()})
+		if err != nil {
+			return false, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+m.gw.Address(network.Resources)+"/activate", bytes.NewReader(data))
+		if err != nil {
+			return false, err
+		}
+		req.Close = true
+		req.Header.Set("Authorization", "Bearer "+m.spec.Guest.Token)
+		req.Header.Set(protocol.WorkerIDHeader, templateID)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return false, nil
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			return false, nil
+		}
+		if resp.StatusCode != http.StatusNoContent {
+			return false, fmt.Errorf("activation HTTP %d", resp.StatusCode)
+		}
+		return true, nil
+	})
+}

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-     width="1480" height="2260" viewBox="0 0 1480 2260" role="img" aria-labelledby="title desc">
+     width="1480" height="2664" viewBox="0 0 1480 2664" role="img" aria-labelledby="title desc">
   <title id="title">ScaleToZero · Engine-independent compute</title>
-  <desc id="desc">A persistent queue signals demand even at zero workers. The autoscaler chooses a target and the reconciler asks the runtime to start processes, Pods or VMs. In each worker compute_ctl launches and supervises a stateless engine. The dispatcher waits for readiness before sending work. Engines access object storage directly. Fresh workload signals guide scaling. Draining blocks new assignments before termination. At zero workers the external trigger remains available. While tasks run, guest pressure drives CPU hotplug and bounded balloon steps. The controller checks free memory after each step and attempts to restore RAM if pressure rises. Optional VM standby reduces CPUs and memory during inactivity, then restores capacity before the next assignment. For VM migration a stable gateway retains TCP forwarding and NAT. The controller copies guest state to a paused target, switches the NIC, resumes the target and releases the source. A lost host requires a new attempt on a replacement VM.</desc>
+  <desc id="desc">A queue commit wakes the scheduler even at zero workers. When enabled, a warm pool supplies ready slots and replenishes them. At zero VMs a new guest can restore a pristine snapshot, update its clock and bind a new worker ID, or start cold. The autoscaler chooses a target and the reconciler asks the runtime to start processes, Pods or VMs. In each worker compute_ctl launches and supervises a stateless engine. The dispatcher waits for readiness before sending work. Engines access object storage directly. Fresh workload signals guide scaling. Draining blocks new assignments before termination. At zero workers the external trigger remains available. While tasks run, guest pressure drives CPU hotplug and bounded balloon steps. The controller checks free memory after each step and attempts to restore RAM if pressure rises. Optional VM standby reduces CPUs and memory during inactivity, then restores capacity before the next assignment. For VM migration a stable gateway retains TCP forwarding and NAT. The controller copies guest state to a paused target, switches the NIC, resumes the target and releases the source. A lost host requires a new attempt on a replacement VM.</desc>
   <defs>
     <style>
       text { font-family: Inter, "Segoe UI", Arial, "Liberation Sans", sans-serif; font-size: 22px; fill: #edf5ff }
@@ -64,7 +64,7 @@
     </g>
   </defs>
 
-  <rect width="1480" height="2260" rx="20" fill="#0b1523"/>
+  <rect width="1480" height="2664" rx="20" fill="#0b1523"/>
   <text x="26" y="46" class="title">ScaleToZero <tspan class="green">· Engine-independent compute</tspan></text>
   <text x="1454" y="44" text-anchor="end" class="section blue">STATELESS WORKERS</text>
 
@@ -80,7 +80,7 @@
       <text x="167" y="200" class="note">Job API + queue</text>
       <rect x="454" y="122" width="250" height="102" rx="12" class="control"/>
       <text x="579" y="164" class="name">Autoscaler</text>
-      <text x="579" y="200" class="note">Backlog + limits</text>
+      <text x="579" y="200" class="note">Demand + reserve</text>
       <rect x="854" y="122" width="238" height="102" rx="12" class="control"/>
       <text x="973" y="164" class="name">Reconciler</text>
       <text x="973" y="200" class="note">Worker IDs + slots</text>
@@ -90,7 +90,7 @@
     </g>
     <path class="wire request" d="M289 183H449"/>
     <circle cx="317" cy="155" r="15" class="blue"/><text x="317" y="162" class="num">1</text>
-    <text x="341" y="162" class="link blue">Demand</text>
+    <text x="341" y="162" class="link blue">Job event</text>
     <path class="wire request" d="M705 183H849"/>
     <circle cx="732" cy="155" r="15" class="blue"/><text x="732" y="162" class="num">2</text>
     <text x="756" y="162" class="link blue">Target</text>
@@ -200,7 +200,7 @@
       <path d="M1156 782H1434" stroke="#46627d" stroke-width="1.6"/>
       <text x="1295" y="825" class="name purple">Scale to zero</text>
       <text x="1295" y="861" class="note">No pending or active work</text>
-      <text x="1295" y="891" class="note">Idle timeout elapsed</text>
+      <text x="1295" y="891" class="note">Idle · warm pool off</text>
       <rect x="1154" y="923" width="282" height="70" rx="10" class="meta"/>
       <text x="1295" y="953" class="link purple">Stale or missing data</text>
       <text x="1295" y="981" class="note">Keep workers running</text>
@@ -228,8 +228,41 @@
     <path class="wire object" d="M943 994V1119"/>
     <text x="921" y="1067" text-anchor="end" class="link gold">Write output</text>
   </g>
+  <!-- Queue events drive both the zero-VM path and a live reserve. -->
+  <g id="vm-wake">
+    <rect x="24" y="1310" width="1432" height="380" rx="16" class="base"/>
+    <text x="48" y="1353" class="section blue">VM STARTUP · EVENT-DRIVEN DISPATCH</text>
+    <text x="1432" y="1353" text-anchor="end" class="note">One controller · one engine configuration</text>
+    <g text-anchor="middle">
+      <rect x="48" y="1436" width="276" height="144" rx="12" class="control"/>
+      <text x="186" y="1475" class="link blue">Queue commit</text>
+      <text x="186" y="1513" class="note">Wake the scheduler</text>
+      <text x="186" y="1548" class="note">Check free slots</text>
+
+      <path d="M325 1487H369V1430H418" class="wire request"/>
+      <path d="M325 1529H369V1574H418" class="wire request"/>
+
+      <rect x="422" y="1377" width="576" height="106" rx="12" class="runtime"/>
+      <text x="710" y="1418" class="link green">Ready slot · optional warm pool</text>
+      <text x="710" y="1456" class="note">Assign work and refill within the worker limit</text>
+
+      <rect x="422" y="1507" width="576" height="136" rx="12" class="meta"/>
+      <text x="710" y="1543" class="link purple">New VM · including wake from zero</text>
+      <text x="710" y="1580" class="note">Cold boot or restore a pristine QEMU image</text>
+      <text x="710" y="1616" class="note">On restore, set the clock and bind a fresh ID</text>
+
+      <path d="M999 1430H1051V1487H1095" class="wire task"/>
+      <path d="M999 1574H1051V1529H1095" class="wire signal"/>
+      <rect x="1099" y="1436" width="333" height="144" rx="12" class="supervisor"/>
+      <text x="1265" y="1475" class="link green">Ready to dispatch</text>
+      <text x="1265" y="1513" class="note">Verify ID and readiness</text>
+      <text x="1265" y="1548" class="note">Claim job · POST /work</text>
+      <text x="740" y="1674" class="note">Capture once before any task · every clone gets its own gateway · failed restore falls back to cold boot</text>
+    </g>
+  </g>
+
   <!-- The optional VM backend, expanded to show endpoint ownership. -->
-  <g id="vm-network">
+  <g id="vm-network" transform="translate(0 404)">
     <rect x="24" y="1310" width="1432" height="858" rx="16" class="base"/>
     <text x="48" y="1354" class="section blue">VM RUNTIME · PLACEMENT AND LIVE MIGRATION</text>
     <text x="1432" y="1354" text-anchor="end" class="note">Same worker UID, guest IP and MAC across hosts</text>
@@ -315,7 +348,7 @@
       </g>
     </g>
   </g>
-  <g id="legend" transform="translate(0 884)">
+  <g id="legend" transform="translate(0 1288)">
     <path d="M24 1310H1456" stroke="#46627d" stroke-width="1.6"/>
     <path d="M28 1343H77" class="wire request"/>
     <text x="91" y="1351" class="note">Lifecycle</text>

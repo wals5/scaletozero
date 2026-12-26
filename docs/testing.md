@@ -14,7 +14,8 @@
 | `make e2e` | Go, Python 3.9+, Linux procfs and file leases in the temporary directory or `/dev/shm` | Process cleanup, controller crashes, storage faults, multi-slot dispatch, custom engines, drain and scale-to-zero |
 | `make integration` | Kubernetes 1.31 [envtest](https://book.kubebuilder.io/reference/envtest) binaries in `KUBEBUILDER_ASSETS` | Actual API server validation, conflicting resource versions, stable worker identity, unschedulable Pods, replacement after failure, eviction and UID-fenced deletion |
 | `make smoke` | Docker, curl, GNU timeout and a CA bundle | A read-only, non-root container with the supervisor as PID 1 exits through both API drain and SIGTERM |
-| `make vm-test` | x86-64 Linux, kernel build tools, QEMU with libslirp and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
+| `make vm-test` | x86-64 Linux, kernel build tools, QEMU with libslirp and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, scale-to-zero, template capture and restore, warm capacity, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
+| `make vm-bench` | Same VM tools as above | Five cold boots and five snapshot restores from zero, plus a separate warm-pool run |
 | `make kind` | Go, Docker, kind 0.27, kubectl 1.31, jq, GNU timeout, OpenSSL and curl with AWS SigV4 | A control plane, two workers, scheduler, kubelet, PVC recovery, Pod eviction and MinIO |
 
 The [Linux CI workflow](../.github/workflows/test.yml) shows how to download and verify envtest. It runs the local, API server and container checks. The [kind workflow](../.github/workflows/kind.yml) runs the cluster lifecycle separately. The default Docker build expects the system trust bundle at `/etc/ssl/certs/ca-certificates.crt`. Override `CA_BUNDLE` if needed.
@@ -24,7 +25,7 @@ To measure Go coverage across both integration tags, build the guest and supply 
 ```bash
 make vm vm-test-initrd
 export KUBEBUILDER_ASSETS="${KUBEBUILDER_ASSETS:-$HOME/.local/opt/scaletozero/envtest-1.31.0}"
-go test -p 1 -count=1 -race -tags='vmtest integration' -timeout=6m \
+go test -p 1 -count=1 -race -tags='vmtest integration' -timeout=10m \
   -coverpkg=./... -coverprofile=coverage.out ./...
 go tool cover -func=coverage.out | tail -1
 ```
@@ -59,10 +60,47 @@ Additional scenarios kill a running engine and require a second attempt on a rep
 ## What each boundary protects
 
 - [Scaling](../internal/scaling/policy_test.go) and [pool tests](../internal/pool/controller_test.go) advance observation times explicitly. They cover lost samples, a full pool, slow startup, an ambiguous create, a failed drain, arrivals during drain, delayed removal, lost workers and leases that protect result commits.
+- [Event tests](../internal/pool/run_test.go) use long regular intervals to distinguish notifications from polling. They cover bursts, retries, recovered jobs, free slots, runtime changes and timer backoff. [Warm reserve tests](../internal/pool/warm_test.go) check startup with an empty queue, replenishment, scale-in and replacement of lost workers.
 - [Queue tests](../internal/jobs/store_test.go) reopen bbolt with unresolved claims, reject stale completions, preserve FIFO ordering and enforce retry limits.
 - [Supervisor tests](../internal/supervisor/http_test.go) exercise authenticated requests, readiness, admission gates and unknown activity. [CLI tests](../cmd/compute_ctl/main_test.go) run real child processes and verify signals and exit behavior.
 - [S3 protocol tests](../internal/objectworker/s3_test.go) use local HTTP fixtures to check signed requests, conditional writes and streaming under backpressure. The kind suite checks the stored bytes against MinIO.
 - [Fake Kubernetes client tests](../internal/kuberuntime/runtime_test.go) examine Pod configuration, isolation and ownership. [Envtest](../internal/kuberuntime/envtest_test.go) starts a real API server and etcd. The reconciler keeps three jobs queued behind two pending Pods. The test marks a Pod unschedulable, then failed, and submits a UID-conditional eviction for another Pod. The controller preserves the unrelated UID on each replacement. Envtest has no scheduler or kubelet, so it cannot demonstrate Pod execution.
+
+## Wake latency
+
+[The wake benchmark](../cmd/scaletozero/wake_vm_test.go) measures a real job from zero running VMs. The controller, queue and object store remain available. Both modes use event-driven dispatch. Each mode starts its own controller and database, runs one setup job, then waits for the VM inventory to empty and the previous TCP forward to close before each timed submission.
+
+- **First GET** starts immediately before `POST /v1/jobs` and ends when the local S3-compatible fixture receives the engine's first object read through the VM gateway. This includes enqueueing, VM provisioning, activation, admission and the start of useful work.
+- **Success** uses the same start time and ends when the job API reports the committed result, polled at 1 ms intervals after the read. The test requires one attempt, one GET and one conditional PUT of `TEST` for the four-byte input `test`. It checks the result key, a fresh worker ID and UID, the startup path and the guest's CPU and memory. Shutdown time is excluded.
+
+### Reproduce
+
+Use the [VM prerequisites](vm.md#build-the-guest) on an x86-64 Linux host. `make vm-test` runs a single functional trial per mode by default. The benchmark below runs without coverage or the race detector. Each run reports its setup time, individual trials, medians, image size and a separate warm-pool observation.
+
+```bash
+make vm-bench
+STZ_WAKE_TRIALS=10 make vm-bench
+STZ_TEST_ACCEL=kvm make vm-bench  # requires a compatible host with /dev/kvm
+```
+
+### Observed results
+
+On one shared Linux host with an AMD EPYC 9V74 and a four-core CPU quota, we ran QEMU 10.0.13 with TCG software emulation, Linux 6.12.60 in the guest and Go 1.24.3. Both groups used the same local VM runtime, initramfs, `compute_ctl` and `object-worker`. Each guest had 2 vCPUs and 512 MiB RAM. We allowed one worker, one slot, a 1 s reconciliation interval and a 1.5 s idle timeout. Standby, active resizing and the warm reserve were off. We ran the cold group first and the snapshot group second, allowing normal host page caching.
+
+**Times in milliseconds.** The snapshot reduced median submission-to-read time by 67.2% in this run. Results depend on host load, acceleration, engine initialization, memory contents and storage throughput. These small samples do not predict KVM or multi-host latency.
+
+| Trial | Cold GET | Snapshot GET | Cold success | Snapshot success |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 4353.78 | 757.04 | 4710.20 | 812.17 |
+| 2 | 3320.64 | 993.79 | 3414.02 | 1081.88 |
+| 3 | 3414.97 | 1658.19 | 3485.17 | 1759.20 |
+| 4 | 3454.56 | 1181.46 | 3515.63 | 1253.08 |
+| 5 | 4029.87 | 1133.64 | 4085.13 | 1195.67 |
+| **Median** | 3454.56 | 1133.64 | 3515.63 | 1195.67 |
+
+**First use.** The excluded cold setup job took 9657.66 ms to first GET and 9761.12 ms to success. The first snapshot-enabled job built a 63,123,638-byte template and took 3795.59 ms to first GET and 3846.66 ms to success. Both setup jobs include host startup effects. The two single observations cannot isolate the cost of capturing a template. The template lives until controller shutdown or a template failure.
+
+**Warm reserve.** With one VM already ready, a separate submission reached its first GET in 106.01 ms (one sample). This keeps idle compute allocated. The test sets the periodic interval to one minute, blocks the first read, verifies replacement capacity within the two-worker limit, then releases the job and checks that the pool returns to one VM and closes the surplus forward.
 
 ## VM lifecycle
 
@@ -70,13 +108,17 @@ The [active resizing tests](../cmd/scaletozero/pressure_test.go) run with one al
 
 The [policy tests](../internal/scaling/pressure/policy_test.go) use explicit timestamps for exact thresholds, hotplug transients, counter resets, changed admissions, cooldowns, growth under pressure and reserve limits. [Reclaim tests](../internal/vmruntime/active_resize_test.go) inject faults between balloon steps and at the final check. They verify attempted restoration on lost measurements, late allocations, failed writes and cancellation, including a failed rollback. These tests inject OOM counters without requiring a destructive out-of-memory event.
 
-
 [The VM CI workflow](../.github/workflows/vm.yml) builds the guest and runs the race detector with the `vmtest` tag. The network tests verify frame boundaries, stale link fencing, aborted switches, router MAC continuity and release of every loopback listener. `go test -race -tags=vmtest -count=20 ./internal/vm/network` repeats those checks without needing a guest kernel.
 
 [The live migration test](../internal/vmruntime/live_test.go) reuses one raw TCP socket for all probes. It injects a failure during RAM transfer and then completes two moves. The object fixture requires a single GET and PUT and compares the full output. Each move logs the longest HTTP exchange. The test also verifies CPU and memory changes, busy reclaim refusal, resource persistence and drain. [The controller test](../cmd/scaletozero/vm_test.go) drives the job and VM APIs through two cold starts.
 
 | Fault or transition | Check |
 | --- | --- |
+| [Repeated wake from zero](../cmd/scaletozero/wake_vm_test.go) | Confirm a new identity and complete object transfer on each cold boot and restore. Check that the template size remains constant and the previous forward closes. |
+| [Clones and live migration](../cmd/scaletozero/snapshot_vm_test.go) | Restore two workers from the same image. Block one GET, complete the other, resize only the blocked VM and move it to a second node daemon. Require the original attempt, no replay and cleanup of both forwards. |
+| [Failed restore or placement](../internal/vmruntime/template_live_test.go) | Block an incoming stream, disconnect the NIC and verify timely cancellation, release of scratch space and a successful cold replacement. Distinguish caller cancellation from a launch timeout. A rejected or timed-out launch must fall back to a cold boot. |
+| [Image transfers](../internal/vm/snapshot/image_test.go) | Exercise independent concurrent readers, short reads and cancellation while a receiver is blocked. |
+| [Template activation](../internal/vm/guest/activation_test.go) | Check clock updates with a stub, concurrent activation and retry after a lost reply. The [supervisor](../internal/supervisor/template_test.go) refuses work before binding and rejects a second identity. |
 | [Pressure during a job](../cmd/scaletozero/pressure_test.go) | Verify CPU 2 → 1 → 2 → 1, memory 512 → 480 → 448 MiB, migration, fast recovery to 512 MiB and a stable hold under memory load. Check the adjustment count, unchanged attempt, zero OOM kills, one result per task, standby and port cleanup. |
 | [Sampling gap and concurrent work](../cmd/scaletozero/pressure_test.go) | Hide QMP during an object read for longer than the reduction window. Verify no shrink, require a fresh window once sampling resumes and restore full capacity for the second slot with idle standby disabled. |
 | [Partial balloon failure](../internal/vmruntime/pressure_live_test.go) | Deliver the first 16 MiB reduction to QEMU and interrupt the second command. Verify restoration to 512 MiB, release of the admission lock and a successful later reduction to 480 MiB. Check both object streams for replay and corruption. |

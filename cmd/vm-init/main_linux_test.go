@@ -21,3 +21,25 @@ func TestBootConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestTemplateCommand(t *testing.T) {
+	for _, tc := range []struct{ template, flags string }{
+		{"false", "--id=guest --listen=:9090"},
+		{"true", "--id=guest --template --listen=:9090"},
+	} {
+		raw := `{"id":"guest","template":` + tc.template + `,"token":"private","args":["--listen=:9090","--","/engine","--template=false"]}`
+		c, err := parseConfig([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(supervisorCommand(c).Args, " ")
+		if got != "/compute_ctl "+tc.flags+" -- /engine --template=false" {
+			t.Fatal(got)
+		}
+		for _, override := range []string{"--template=false", "-template", "--template"} {
+			if _, err := parseConfig([]byte(strings.Replace(raw, "--listen=:9090", override, 1))); err == nil {
+				t.Fatalf("accepted %s override", override)
+			}
+		}
+	}
+}

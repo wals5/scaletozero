@@ -33,3 +33,9 @@ type Standby interface {
 type DispatchGuard interface {
 	BeginDispatch(instance Instance) (finish func(), ok bool)
 }
+
+// Notifier wakes the pool after asynchronous capacity changes. Coalesced
+// events are hints. The next List and status probes are authoritative.
+type Notifier interface {
+	Changes() <-chan struct{}
+}

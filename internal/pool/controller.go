@@ -6,7 +6,6 @@ package pool
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -43,6 +42,7 @@ type worker struct {
 	unavailableSince time.Time
 	active           int // assigned here, including work whose result is being committed
 	draining         bool
+	terminationAck   bool
 	reclaimRequested bool
 	unreachable      bool
 	ctx              context.Context
@@ -87,33 +87,8 @@ func (c *Controller) Snapshot() Snapshot {
 	return Snapshot{}
 }
 
-// Run returns on cancellation or a queue error. Unfinished claims remain in
-// the database and are recovered by the next exclusive owner.
-func (c *Controller) Run(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer func() { cancel(); c.wg.Wait() }()
-	ticker := time.NewTicker(c.interval)
-	defer ticker.Stop()
-	if err := c.step(ctx, time.Now()); err != nil {
-		return err
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case result := <-c.done:
-			if err := c.finish(result); err != nil {
-				return fmt.Errorf("commit task: %w", err)
-			}
-		case <-ticker.C:
-			if err := c.step(ctx, time.Now()); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-func (c *Controller) step(ctx context.Context, now time.Time) error {
+// step reports whether unresolved demand or shutdown needs a prompt recheck.
+func (c *Controller) step(ctx context.Context, now time.Time) (bool, error) {
 	instances, err := c.runtime.List(ctx)
 	if err != nil {
 		for _, w := range c.workers {
@@ -121,25 +96,33 @@ func (c *Controller) step(ctx context.Context, now time.Time) error {
 			w.reclaimRequested = false
 		}
 		slog.Warn("cannot list workers", "error", err)
-		return nil
+		counts, err := c.store.Counts()
+		return counts.Queued > 0 || c.policy.WarmWorkers > 0 || len(c.workers) > 0, err
 	}
 	c.observe(ctx, instances)
 	counts, err := c.store.Counts()
 	if err != nil {
-		return err
+		return false, err
 	}
 	view := Snapshot{
 		Counts: counts, Target: c.policy.Target(counts.Queued, counts.Running),
 		Workers: len(c.workers), ObservedAt: now,
 	}
-	for _, w := range c.workers {
-		if w.accepting() && !w.instance.Standby && !w.instance.Reduced {
+	// Fill open slots before taking a whole worker from the warm reserve.
+	for _, busy := range []bool{true, false} {
+		for _, w := range c.workers {
+			if view.Queued == 0 {
+				break
+			}
+			if !w.accepting() || !w.fullSize() || w.busy() != busy {
+				continue
+			}
 			if err := c.dispatch(ctx, w, &view.Counts); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
-	c.reconcileCapacity(ctx, &view)
+	pending := c.reconcileCapacity(ctx, &view)
 	c.latest.Store(&view)
-	return nil
+	return pending, nil
 }

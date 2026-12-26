@@ -68,7 +68,7 @@ func parseConfig(raw []byte) (guest.Config, error) {
 			break
 		}
 		flag, _, _ := strings.Cut(arg, "=")
-		if flag == "--id" || flag == "-id" {
+		if flag == "--id" || flag == "-id" || flag == "--template" || flag == "-template" {
 			return guest.Config{}, errors.New("guest worker ID cannot be overridden")
 		}
 	}
@@ -81,12 +81,21 @@ func parseConfig(raw []byte) (guest.Config, error) {
 	return c, nil
 }
 
-func supervise(cfg guest.Config) error {
-	cmd := exec.Command("/compute_ctl", append([]string{"--id=" + cfg.ID}, cfg.Args...)...)
+func supervisorCommand(cfg guest.Config) *exec.Cmd {
+	args := []string{"--id=" + cfg.ID}
+	if cfg.Template {
+		args = append(args, "--template")
+	}
+	cmd := exec.Command("/compute_ctl", append(args, cfg.Args...)...)
 	cmd.Env = append(cfg.Env, protocol.TokenEnv+"="+cfg.Token)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	// Restrict access to root-only fw_cfg secrets and CPU controls.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532}}
+	return cmd
+}
+
+func supervise(cfg guest.Config) error {
+	cmd := supervisorCommand(cfg)
 	if err := cmd.Start(); err != nil {
 		return err
 	}

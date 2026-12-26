@@ -23,6 +23,14 @@ func (w *worker) accepting() bool {
 	return w.ready() && !w.status.AdmissionBlocked
 }
 
+func (w *worker) fullSize() bool { return !w.instance.Standby && !w.instance.Reduced }
+
+func (w *worker) busy() bool {
+	return w.active > 0 || (w.status.Active != nil && *w.status.Active > 0)
+}
+
+func (w *worker) warm() bool { return w.accepting() && w.fullSize() && !w.busy() }
+
 // Give a starting or unreachable worker a minute to recover. After that it
 // still consumes a hard slot, but cannot satisfy demand on its own.
 func (w *worker) unavailable(now time.Time) bool {
@@ -36,9 +44,15 @@ func (w *worker) unavailable(now time.Time) bool {
 	return w.active == 0 && now.Sub(w.unavailableSince) >= time.Minute
 }
 
-func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot) {
+func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot) bool {
 	now := view.ObservedAt
+	warm, busy := 0, 0
 	for _, w := range c.workers {
+		if w.busy() {
+			busy++
+		} else if w.warm() {
+			warm++
+		}
 		switch {
 		case w.draining:
 			view.Draining++
@@ -51,15 +65,21 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot) {
 		}
 	}
 	available := view.Workers - view.Draining - view.Unavailable
+	// Busy workers can occupy more machines than the ideal packed target.
+	// Do not disturb their claims or wait for an impossible reserve.
+	reserve := min(c.policy.WarmWorkers, max(0, view.Target-busy))
 	for _, w := range c.workers {
-		idle := w.ready() && w.active == 0 && *w.status.Active == 0 && view.Queued == 0
+		idle := w.ready() && !w.busy() && view.Queued == 0
 		w.idleSince = scaling.IdleSince(w.idleSince, now, idle)
 		if !idle {
 			w.reclaimRequested = false
 		}
-		if c.policy.CanDrain(w.idleSince, now, available, view.Target) {
+		if c.policy.CanDrain(w.idleSince, now, available, view.Target) && (!w.warm() || warm > reserve) {
 			// Fence locally before the first RPC. Even a lost acknowledgment
 			// may mean the worker permanently closed its admission gate.
+			if w.warm() {
+				warm--
+			}
 			w.draining = true
 			view.Draining++
 			if w.instance.Standby {
@@ -78,21 +98,23 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot) {
 			c.standby.SetStandby(w.ctx, w.instance, true)
 		}
 	}
-	if view.Queued > 0 {
-		if c.standby != nil {
-			c.restore(view.Queued)
+	missingWarm := max(0, reserve-warm)
+	if view.Queued > 0 || c.policy.WarmWorkers > 0 {
+		if c.standby != nil && (view.Queued > 0 || missingWarm > 0) {
+			c.restore(view.Queued, missingWarm)
 		}
 		missing := min(view.Target-available, c.policy.MaxWorkers-view.Workers)
 		view.Workers += c.provision(ctx, missing)
 	}
+	return view.Queued > 0 || view.Draining > 0 || missingWarm > 0
 }
 
 // Restore as few workers as possible. Prefer standby on ties so an active
 // request finishing does not displace a pending restore.
-func (c *Controller) restore(queued int) {
+func (c *Controller) restore(queued, missingWarm int) {
 	var candidates []*worker
 	for _, w := range c.workers {
-		if (w.instance.Standby || w.instance.Reduced) && w.accepting() && c.freeSlots(w) > 0 {
+		if !w.fullSize() && w.accepting() && c.freeSlots(w) > 0 {
 			candidates = append(candidates, w)
 		}
 	}
@@ -109,11 +131,17 @@ func (c *Controller) restore(queued int) {
 		return cmp.Compare(a.instance.ID, b.instance.ID)
 	})
 	for _, w := range candidates {
-		c.standby.SetStandby(w.ctx, w.instance, false)
-		queued -= c.freeSlots(w)
-		if queued <= 0 {
-			break
+		switch {
+		case queued > 0:
+			queued -= c.freeSlots(w)
+		case missingWarm == 0:
+			return
+		case w.busy():
+			continue
+		default:
+			missingWarm--
 		}
+		c.standby.SetStandby(w.ctx, w.instance, false)
 	}
 }
 
@@ -135,7 +163,7 @@ func (c *Controller) provision(ctx context.Context, missing int) int {
 }
 
 func (c *Controller) stop(ctx context.Context, w *worker) {
-	if w.active != 0 || w.instance.Deleting || w.instance.Exited || w.status.Phase == "" || w.status.Phase == protocol.Terminating {
+	if w.terminationAck || w.active != 0 || w.instance.Deleting || w.instance.Exited || w.status.Phase == "" || w.status.Phase == protocol.Terminating {
 		return
 	}
 	// A hook can recover unknown activity. Termination requires an explicit
@@ -145,7 +173,9 @@ func (c *Controller) stop(ctx context.Context, w *worker) {
 	}
 	if err := c.client.Terminate(ctx, w.instance); err != nil {
 		slog.Warn("termination not confirmed", "worker", w.instance.ID, "error", err)
+		return
 	}
+	w.terminationAck = true
 }
 
 // observe reconciles against the runtime's complete inventory. Missing UIDs
@@ -180,7 +210,9 @@ func (c *Controller) observe(ctx context.Context, instances []runtime.Instance) 
 		if instance.Retire {
 			w.draining = true
 		}
-		if instance.URL == "" || instance.Maintenance {
+		// After a positive terminate acknowledgment only the runtime can
+		// confirm exit. The guest may no longer answer management requests.
+		if w.terminationAck || instance.URL == "" || instance.Maintenance {
 			continue
 		}
 		probes.Add(1)

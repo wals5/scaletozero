@@ -33,7 +33,7 @@ func (w *worker) maintenance(path string) bool {
 		w.hold = reservation{}
 		return true
 	}
-	if w.draining || w.unknown || w.stopping || w.hold.held() {
+	if w.unbound() || w.draining || w.unknown || w.stopping || w.hold.held() {
 		return false
 	}
 	switch op {

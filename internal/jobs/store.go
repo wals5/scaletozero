@@ -36,6 +36,7 @@ type Job struct {
 type Store struct {
 	db          *bolt.DB
 	maxAttempts int
+	submitted   chan struct{}
 }
 
 var (
@@ -56,7 +57,7 @@ func Open(path string, maxAttempts int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, maxAttempts: maxAttempts}
+	s := &Store{db: db, maxAttempts: maxAttempts, submitted: make(chan struct{}, 1)}
 	if err = db.Update(s.recover); err != nil {
 		db.Close()
 		return nil, err
@@ -65,6 +66,10 @@ func Open(path string, maxAttempts int) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Submitted wakes the single scheduler after a new Submit commits. Bursts
+// coalesce, so the scheduler always reads the durable queue on wake and boot.
+func (s *Store) Submitted() <-chan struct{} { return s.submitted }
 
 // No worker from an earlier controller can publish through this transaction.
 // A retry always uses a different output key, even if the old child is alive.
@@ -140,6 +145,12 @@ func (s *Store) Submit(id, input string) (j Job, created bool, err error) {
 		created = true
 		return enqueue(tx, j)
 	})
+	if err == nil && created {
+		select {
+		case s.submitted <- struct{}{}:
+		default:
+		}
+	}
 	return
 }
 

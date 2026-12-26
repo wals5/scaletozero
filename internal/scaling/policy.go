@@ -11,6 +11,7 @@ type Policy struct {
 	Slots        int
 	IdleTimeout  time.Duration
 	StandbyAfter time.Duration
+	WarmWorkers  int
 }
 
 func (p Policy) Validate() error {
@@ -20,12 +21,18 @@ func (p Policy) Validate() error {
 	if p.StandbyAfter < 0 || p.StandbyAfter >= p.IdleTimeout {
 		return errors.New("standby interval must be zero or shorter than the idle timeout")
 	}
+	if p.WarmWorkers < 0 || p.WarmWorkers > p.MaxWorkers {
+		return errors.New("warm worker count must be between zero and max workers")
+	}
+	if p.WarmWorkers > 0 && p.StandbyAfter > 0 {
+		return errors.New("warm workers and standby are mutually exclusive")
+	}
 	return nil
 }
 
 // Target is a capacity goal. Reaching it must never interrupt active work.
 func (p Policy) Target(queued, running int) int {
-	return min(p.MaxWorkers, (queued+running+p.Slots-1)/p.Slots)
+	return min(p.MaxWorkers, (queued+running+p.Slots-1)/p.Slots+p.WarmWorkers)
 }
 
 // IdleSince resets the idle interval whenever evidence is lost.

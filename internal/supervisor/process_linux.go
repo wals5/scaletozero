@@ -19,6 +19,7 @@ import (
 )
 
 type Config struct {
+	Template                                   bool
 	ID, Token, Listen, EngineAddr              string
 	ReadyPath, WorkPath, DrainPath             string
 	Slots                                      int

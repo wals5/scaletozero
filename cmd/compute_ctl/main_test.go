@@ -20,6 +20,7 @@ import (
 
 	"github.com/wals5/scaletozero/internal/localruntime"
 	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/runtime"
 	"github.com/wals5/scaletozero/internal/workerclient"
 )
 
@@ -111,14 +112,15 @@ type process struct {
 	cmd *exec.Cmd
 }
 
-func start(t *testing.T, mode string) *process {
+func start(t *testing.T, mode string, flags ...string) *process {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	grace := "3s"
 	if mode == "ignore" {
 		grace = "200ms"
 	}
-	cmd := exec.CommandContext(ctx, os.Args[0], "ctl", "--id=w1", "--slots=1", "--shutdown-timeout="+grace, "--", os.Args[0], "engine", mode, "$literal arg")
+	args := append([]string{"ctl", "--id=w1", "--slots=1", "--shutdown-timeout=" + grace}, flags...)
+	cmd := exec.CommandContext(ctx, os.Args[0], append(args, "--", os.Args[0], "engine", mode, "$literal arg")...)
 	cmd.Env = append(os.Environ(), protocol.TokenEnv+"=test-only", "STZ_ENGINE_ADDR=invalid", "GORACE=atexit_sleep_ms=0")
 	cmd.Stderr = os.Stderr
 	p, err := cmd.StdoutPipe()
@@ -313,4 +315,50 @@ func TestLocalRuntime(t *testing.T) {
 	if _, err := rt.Create(ctx, "w2"); err == nil {
 		t.Fatal("started after shutdown")
 	}
+}
+
+// The engine starts once and sees the same argv before and after assignment.
+func TestTemplateProcess(t *testing.T) {
+	barrier := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer barrier.Close()
+	p := start(t, barrier.URL, "--template")
+	client := workerclient.New("test-only", 3*time.Second)
+	w := runtime.Instance{ID: "w1", URL: p.url}
+	s, err := client.Status(t.Context(), w)
+	if err != nil || s.Phase != protocol.Ready || !s.AdmissionBlocked || s.Active == nil || *s.Active != 0 || s.Admissions != 0 {
+		t.Fatalf("unassigned worker: %+v %v", s, err)
+	}
+	if code, _ := p.call("/work"); code != 409 {
+		t.Fatalf("accepted work before assignment: %d", code)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), "POST", p.url+"/bind", strings.NewReader(`{"id":"assigned"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer test-only")
+	req.Header.Set(protocol.WorkerIDHeader, w.ID)
+	res, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 204 {
+		t.Fatal("assignment:", res.Status)
+	}
+	if code, _ := p.call("/status"); code != 409 {
+		t.Fatal("template identity still accepted:", code)
+	}
+	w.ID = "assigned"
+	attempt := protocol.NewID()
+	task := protocol.Task{ID: "job", Attempt: attempt, Input: "inputs/a", Output: protocol.OutputKey("job", attempt)}
+	if got, err := client.Work(t.Context(), w, task); err != nil || got.Bytes != 12 {
+		t.Fatalf("work after assignment: %+v %v", got, err)
+	}
+	if err := client.Drain(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Terminate(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	p.assertExit(t, 0)
 }

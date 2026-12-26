@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,8 @@ type vmController struct {
 	t       *testing.T
 	ctx     context.Context
 	url     string
+	timeout time.Duration
+	readAt  chan time.Time
 	started chan struct{}
 	release func()
 	reads   atomic.Int32
@@ -38,12 +41,25 @@ type vmController struct {
 
 func startVMController(t *testing.T, holdRead int32, flags ...string) *vmController {
 	t.Helper()
+	api := &vmController{t: t}
+	api.startWithStore(holdRead, flags...)
+	return api
+}
+
+func (api *vmController) startWithStore(holdRead int32, flags ...string) {
+	t := api.t
+	t.Helper()
 	gate := make(chan struct{})
-	api := &vmController{t: t, started: make(chan struct{}), release: sync.OnceFunc(func() { close(gate) })}
+	api.started = make(chan struct{})
+	api.release = sync.OnceFunc(func() { close(gate) })
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"example"`)
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/vm-tests/inputs/example":
+			select {
+			case api.readAt <- time.Now():
+			default:
+			}
 			if api.reads.Add(1) == holdRead {
 				close(api.started)
 				select {
@@ -77,7 +93,6 @@ func startVMController(t *testing.T, holdRead int32, flags ...string) *vmControl
 	t.Setenv("AWS_ACCESS_KEY_ID", "fixture")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture-secret")
 	api.start("/object-worker", "STZ_S3_ENDPOINT,STZ_S3_BUCKET,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY", flags...)
-	return api
 }
 
 func (api *vmController) start(engine, env string, flags ...string) {
@@ -106,7 +121,7 @@ func (api *vmController) start(engine, env string, flags ...string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), cmp.Or(api.timeout, 120*time.Second))
 	stopped := make(chan error, 1)
 	go func() { stopped <- serve(ctx, c, ln) }()
 	t.Cleanup(func() {
@@ -175,6 +190,11 @@ func (a *vmController) submit(id string, want int) jobs.Job {
 
 func (a *vmController) waitResult(id string, attempts int) jobs.Job {
 	a.t.Helper()
+	return a.pollResult(id, attempts, 100*time.Millisecond)
+}
+
+func (a *vmController) pollResult(id string, attempts int, interval time.Duration) jobs.Job {
+	a.t.Helper()
 	for {
 		var j jobs.Job
 		a.request("jobs/"+id, "", 200, &j)
@@ -190,7 +210,7 @@ func (a *vmController) waitResult(id string, attempts int) jobs.Job {
 		if j.State == jobs.Failed {
 			a.t.Fatal(j)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(interval)
 	}
 }
 

@@ -49,6 +49,7 @@ func parse(args []string) (config, error) {
 	f.IntVar(&c.policy.MaxWorkers, "max-workers", 4, "pool size limit including starting and draining workers")
 	f.IntVar(&c.policy.Slots, "slots", 1, "concurrent calls per worker")
 	f.DurationVar(&c.policy.IdleTimeout, "idle-timeout", time.Minute, "continuous idle interval before scale-in")
+	f.IntVar(&c.policy.WarmWorkers, "vm-warm-pool", 0, "additional ready VMs within max-workers (0 permits scale-to-zero)")
 	f.DurationVar(&c.policy.StandbyAfter, "vm-standby-after", 0, "reduce resources after continuous VM inactivity (0 disables)")
 	f.DurationVar(&c.interval, "interval", time.Second, "reconciliation interval")
 	f.DurationVar(&c.workTimeout, "work-timeout", 30*time.Minute, "maximum duration of an engine request")

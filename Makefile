@@ -42,7 +42,7 @@ kind: image
 
 check: vet race e2e
 
-.PHONY: vm vm-test vm-initrd vm-test-initrd vm-kernel
+.PHONY: vm vm-test vm-bench vm-initrd vm-test-initrd vm-kernel
 vm-kernel: bin/vm/bzImage
 
 bin/vm/bzImage: vm/guest/kernel.config vm/guest/build-kernel.sh
@@ -59,4 +59,8 @@ vm-test-initrd:
 	VM_ENGINE="$(CURDIR)/bin/vm/pressure-engine" STZ_INITRD_OUTPUT=bin/vm/pressure.cpio.gz CA_BUNDLE="$(CA_BUNDLE)" bash vm/guest/build-initramfs.sh
 
 vm-test: vm vm-test-initrd
-	$(GO) test -p 1 -race -count=1 -timeout=6m -v -tags=vmtest ./internal/vm/network ./internal/vmruntime ./cmd/scaletozero
+	$(GO) test -p 1 -race -count=1 -timeout=10m -v -tags=vmtest ./internal/vm/network ./internal/vmruntime ./cmd/scaletozero
+
+STZ_WAKE_TRIALS ?= 5
+vm-bench: vm
+	STZ_WAKE_TRIALS="$(STZ_WAKE_TRIALS)" $(GO) test -count=1 -timeout=10m -v -tags=vmtest -run '^TestVM(WakeLatency|WarmPool)$$' ./cmd/scaletozero

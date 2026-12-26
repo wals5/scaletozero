@@ -21,6 +21,7 @@ type worker struct {
 	stop   chan struct{}
 	// Gate admissions and drain with the same lock. Never hold it over I/O.
 	mu                                   sync.Mutex
+	id                                   string
 	active                               int
 	admissions                           uint64
 	unknown, draining, drained, stopping bool
@@ -29,7 +30,7 @@ type worker struct {
 }
 
 func newWorker(cfg Config) *worker {
-	return &worker{cfg: cfg, stop: make(chan struct{}), engine: &http.Client{
+	return &worker{cfg: cfg, id: cfg.ID, stop: make(chan struct{}), engine: &http.Client{
 		Transport:     &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: protocol.MaxBody},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -38,7 +39,7 @@ func newWorker(cfg Config) *worker {
 func (w *worker) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	op := r.Method + " " + r.URL.Path
 	if op == "GET /readyz" {
-		if w.status(r.Context()).Phase != protocol.Ready {
+		if s := w.status(r.Context()); s.Phase != protocol.Ready || (w.cfg.Template && s.ID == w.cfg.ID) {
 			http.Error(rw, "not ready", http.StatusServiceUnavailable)
 		}
 		return
@@ -48,8 +49,19 @@ func (w *worker) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if len(r.Header.Values(protocol.WorkerIDHeader)) != 1 || r.Header.Get(protocol.WorkerIDHeader) != w.cfg.ID {
+	if op == "POST /bind" {
+		w.bind(rw, r)
+		return
+	}
+	w.mu.Lock()
+	id, unbound := w.id, w.unbound()
+	w.mu.Unlock()
+	if len(r.Header.Values(protocol.WorkerIDHeader)) != 1 || r.Header.Get(protocol.WorkerIDHeader) != id {
 		http.Error(rw, "worker identity mismatch", http.StatusConflict)
+		return
+	}
+	if unbound && r.Method == "POST" {
+		http.Error(rw, "template not activated", http.StatusConflict)
 		return
 	}
 	if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/maintenance/") {
@@ -62,8 +74,17 @@ func (w *worker) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	switch op {
 	case "GET /status":
+		if unbound {
+			// Do not preserve the preparer's TCP session in the snapshot.
+			rw.Header().Set("Connection", "close")
+		}
+		s := w.status(r.Context())
+		if s.ID != id {
+			http.Error(rw, "worker identity changed", http.StatusConflict)
+			return
+		}
 		rw.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(rw).Encode(w.status(r.Context()))
+		_ = json.NewEncoder(rw).Encode(s)
 	case "GET /metrics":
 		w.metrics(rw)
 	case "POST /work":
@@ -115,7 +136,7 @@ func (w *worker) status(ctx context.Context) protocol.Status {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	s := protocol.Status{ID: w.cfg.ID, Slots: w.cfg.Slots, Phase: protocol.Starting, Admissions: w.admissions, AdmissionBlocked: w.hold.fenceAdmissions && w.hold.held()}
+	s := protocol.Status{ID: w.id, Slots: w.cfg.Slots, Phase: protocol.Starting, Admissions: w.admissions, AdmissionBlocked: w.unbound() || (w.hold.fenceAdmissions && w.hold.held())}
 	if !w.unknown {
 		active := w.active
 		s.Active = &active
@@ -147,7 +168,7 @@ func (w *worker) work(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.mu.Lock()
-	if w.draining || (w.hold.fenceAdmissions && w.hold.held()) || w.active >= w.cfg.Slots || r.Context().Err() != nil {
+	if w.unbound() || w.draining || (w.hold.fenceAdmissions && w.hold.held()) || w.active >= w.cfg.Slots || r.Context().Err() != nil {
 		w.mu.Unlock()
 		http.Error(rw, "worker unavailable", http.StatusConflict)
 		return

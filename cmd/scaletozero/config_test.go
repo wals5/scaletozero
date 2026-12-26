@@ -126,3 +126,34 @@ func TestPressureFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestVMWakeFlags(t *testing.T) {
+	t.Setenv("STZ_API_TOKEN", "api")
+	t.Setenv("STZ_WORKER_TOKEN", "worker")
+	dir := t.TempDir()
+	for _, flags := range [][]string{
+		{"--vm-snapshot-dir=" + dir}, {"--runtime=kubernetes", "--vm-warm-pool=1"},
+		{"--runtime=vm", "--vm-warm-pool=-1"}, {"--runtime=vm", "--vm-warm-pool=2", "--max-workers=1"},
+		{"--runtime=vm", "--vm-warm-pool=1", "--vm-standby-after=10s"},
+	} {
+		if _, err := parse(append(flags, "--", "/engine")); err == nil {
+			t.Error("unexpected mode", flags)
+		}
+	}
+	for _, tc := range []struct {
+		dir   string
+		valid bool
+	}{{dir, true}, {dir + "/missing", false}, {"../../go.mod", false}} {
+		cfg, err := parse([]string{"--runtime=vm", "--vm-qemu=/bin/false", "--vm-kernel=../../go.mod", "--vm-initrd=../../go.mod", "--vm-accel=tcg", "--vm-snapshot-dir=" + tc.dir, "--vm-warm-pool=1", "--", "/engine"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := cfg.virtualMachines()
+		if rt != nil {
+			rt.Close()
+		}
+		if (err == nil) != tc.valid {
+			t.Fatal(tc, err)
+		}
+	}
+}

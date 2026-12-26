@@ -17,7 +17,7 @@ func TestShutdownPersistsPendingQueue(t *testing.T) {
 	t.Setenv("STZ_API_TOKEN", "test")
 	t.Setenv("STZ_WORKER_TOKEN", "")
 	path := filepath.Join(t.TempDir(), "db")
-	c, err := parse([]string{"--db=" + path, "--interval=1h", "--compute-ctl=/bin/false", "--", "engine"})
+	c, err := parse([]string{"--db=" + path, "--interval=1h", "--compute-ctl=/bin/true", "--", "engine"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestShutdownPersistsPendingQueue(t *testing.T) {
 		}
 	}
 	request("GET", "/healthz", "", 200)
-	// No worker should start between submission and shutdown.
+	// The stub exits cleanly without announcing readiness, even if woken immediately.
 	for i := range 3 {
 		request("POST", "/v1/jobs", fmt.Sprintf(`{"id":"job%d","input":"inputs/file"}`, i), 202)
 	}
