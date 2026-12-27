@@ -17,13 +17,17 @@ import (
 // measured on the source within the transfer phase. A client can also see
 // delay while the gateway switches and the destination resumes.
 type MigrationTiming struct {
-	PrepareUS     int64  `json:"prepare_us"`
-	TransferUS    int64  `json:"transfer_us"`
-	SwitchUS      int64  `json:"switch_us"`
-	ResumeUS      int64  `json:"resume_us"`
-	CleanupUS     int64  `json:"cleanup_us"`
-	TotalUS       int64  `json:"total_us"`
-	QMPDowntimeMS *int64 `json:"qmp_downtime_ms,omitempty"`
+	SwitchedAt    time.Time `json:"switched_at"`
+	VerifyUS      int64     `json:"verify_us"`   // within TransferUS
+	ContinueUS    int64     `json:"continue_us"` // within ResumeUS
+	DirtySyncs    int64     `json:"dirty_syncs,omitempty"`
+	PrepareUS     int64     `json:"prepare_us"`
+	TransferUS    int64     `json:"transfer_us"`
+	SwitchUS      int64     `json:"switch_us"`
+	ResumeUS      int64     `json:"resume_us"`
+	CleanupUS     int64     `json:"cleanup_us"`
+	TotalUS       int64     `json:"total_us"`
+	QMPDowntimeMS *int64    `json:"qmp_downtime_ms,omitempty"`
 }
 
 // Migrate keeps the source authoritative through pre-copy. The destination
@@ -61,6 +65,15 @@ func (r *Runtime) migrate(ctx context.Context, plan move) error {
 	if s.Phase != protocol.Ready || s.Active == nil {
 		return ErrConflict
 	}
+	// Check the actual source accelerator before reserving either worker.
+	old := m.running
+	src := monitor(old)
+	if err := src.CheckLiveMigration(ctx); err != nil {
+		if errors.Is(err, qmp.ErrLiveMigrationUnsupported) {
+			return fmt.Errorf("%w: %w", ErrConflict, err)
+		}
+		return fmt.Errorf("check migration source: %w", err)
+	}
 	release, err := r.reserve(ctx, m, false)
 	if err != nil {
 		return err
@@ -72,12 +85,16 @@ func (r *Runtime) migrate(ctx context.Context, plan move) error {
 	if err != nil {
 		return fmt.Errorf("prepare destination: %w", err)
 	}
-	old := m.running
-	src, dst := monitor(old), monitor(dest)
+	dst, closeDst := monitor(dest).Session()
+	defer closeDst()
 	r.changing(m)
-	prepared := time.Since(start).Microseconds()
-	downtime, err := copyState(ctx, old, dest, src, dst)
+	timing := MigrationTiming{PrepareUS: time.Since(start).Microseconds()}
+	err = copyState(ctx, old, dest, src, dst, &timing)
 	transferred := time.Since(start).Microseconds()
+	timing.TransferUS = transferred - timing.PrepareUS
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err == nil {
 		err = port.Commit()
 	}
@@ -99,15 +116,28 @@ func (r *Runtime) migrate(ctx context.Context, plan move) error {
 	}
 	// The NIC has moved. Never resume the source after this point, even
 	// when the caller disconnects before receiving the response.
+	timing.SwitchedAt = time.Now()
+	switched := timing.SwitchedAt.Sub(start).Microseconds()
+	timing.SwitchUS = switched - transferred
 	r.mu.Lock()
 	m.host, m.running = target, dest
 	r.mu.Unlock()
-	switched := time.Since(start).Microseconds()
 	resume, stop := context.WithTimeout(context.Background(), 15*time.Second)
 	defer stop()
 	err = dst.Cont(resume)
+	timing.ContinueUS = time.Since(start).Microseconds() - switched
 	if err == nil {
 		err = waitState(resume, dst, "running")
+	}
+	if err != nil && resume.Err() == nil {
+		// cont may have succeeded even if its reply or the next status
+		// query was lost. Verify on a fresh tunnel without replaying cont.
+		closeDst()
+		if state, probeErr := monitor(dest).Status(resume); probeErr == nil && state == "running" {
+			err = nil
+		} else {
+			err = errors.Join(err, probeErr)
+		}
 	}
 	if err != nil {
 		// Avoid retaining a permanently paused worker. A lost link marks the
@@ -118,58 +148,63 @@ func (r *Runtime) migrate(ctx context.Context, plan move) error {
 	if err := old.Close(); err != nil {
 		return err
 	}
-	total := time.Since(start).Microseconds()
+	timing.ResumeUS = resumed - switched
+	timing.TotalUS = time.Since(start).Microseconds()
+	timing.CleanupUS = timing.TotalUS - resumed
 	r.mu.Lock()
-	m.lastMigration = &MigrationTiming{
-		PrepareUS: prepared, TransferUS: transferred - prepared,
-		SwitchUS: switched - transferred, ResumeUS: resumed - switched,
-		CleanupUS: total - resumed, TotalUS: total, QMPDowntimeMS: downtime,
-	}
+	m.lastMigration = &timing
 	r.mu.Unlock()
 	return nil
 }
 
-func copyState(ctx context.Context, old, dest node.Machine, src, dst *qmp.Client) (*int64, error) {
+func copyState(ctx context.Context, old, dest node.Machine, source, dst *qmp.Client, timing *MigrationTiming) error {
 	if err := dst.Incoming(ctx, dest.URI(node.Receive)); err != nil {
-		return nil, fmt.Errorf("enable incoming: %w", err)
+		return fmt.Errorf("enable incoming: %w", err)
 	}
 	receiver, err := dest.Dial(ctx, node.Receive)
 	if err != nil {
-		return nil, fmt.Errorf("connect receiver: %w", err)
+		return fmt.Errorf("connect receiver: %w", err)
 	}
 	defer receiver.Close()
 	sender, err := old.Dial(ctx, node.Send)
 	if err != nil {
-		return nil, fmt.Errorf("open sender: %w", err)
+		return fmt.Errorf("open sender: %w", err)
 	}
 	defer sender.Close()
+	src, closeSrc := source.Session()
+	defer closeSrc()
 	sent, stop := bridge(sender, receiver)
 	defer stop()
 	// Keep the source running through more dirty-page rounds. This
 	// target applies only to live moves, never to frozen template capture.
 	if err := src.SetDowntime(ctx, 50*time.Millisecond); err != nil {
-		return nil, fmt.Errorf("set migration downtime: %w", err)
+		return fmt.Errorf("set migration downtime: %w", err)
 	}
 	if err := src.Migrate(ctx, old.URI(node.Send)); err != nil {
-		return nil, fmt.Errorf("start migration: %w", err)
+		return fmt.Errorf("start migration: %w", err)
 	}
-	var downtime *int64
 	// Wake the last poll as soon as the state stream ends. The stream
 	// can also close on error, so QMP must still confirm both guests.
-	if err := pollOn(ctx, sent, func() (bool, error) {
-		status, reported, err := src.MigrationWithDowntime(ctx)
-		if status == "cancelled" {
+	if err := pollOn(ctx, sent, pollInterval, func() (bool, error) {
+		info, err := src.QueryMigration(ctx)
+		if info.Status == "cancelled" {
 			return false, errors.New("migration cancelled")
 		}
-		downtime = reported
-		return status == "completed", err
+		timing.QMPDowntimeMS, timing.DirtySyncs = info.DowntimeMS, info.RAM.DirtySyncs
+		return info.Status == "completed", err
 	}); err != nil {
-		return nil, fmt.Errorf("pre-copy: %w", err)
+		return fmt.Errorf("pre-copy: %w", err)
 	}
+	verify := time.Now()
 	if err := waitState(ctx, src, "postmigrate"); err != nil {
-		return nil, err
+		return err
 	}
-	return downtime, waitState(ctx, dst, "paused")
+	closeSrc()
+	if err := waitState(ctx, dst, "paused"); err != nil {
+		return err
+	}
+	timing.VerifyUS = time.Since(verify).Microseconds()
+	return nil
 }
 
 // Relay only the lifetime of this migration. Both node connections are
@@ -195,7 +230,7 @@ func bridge(sender, receiver net.Conn) (<-chan struct{}, func()) {
 
 func waitState(ctx context.Context, c *qmp.Client, want string) error {
 	var last string
-	err := poll(ctx, func() (bool, error) {
+	err := pollOn(ctx, nil, time.Millisecond, func() (bool, error) {
 		status, err := c.Status(ctx)
 		last = status
 		return status == want, err
@@ -253,11 +288,13 @@ func recoverSource(ctx context.Context, c recoveryMonitor) error {
 	return nil
 }
 
+const pollInterval = 50 * time.Millisecond
+
 func poll(ctx context.Context, fn func() (bool, error)) error {
-	return pollOn(ctx, nil, fn)
+	return pollOn(ctx, nil, pollInterval, fn)
 }
 
-func pollOn(ctx context.Context, wake <-chan struct{}, fn func() (bool, error)) error {
+func pollOn(ctx context.Context, wake <-chan struct{}, delay time.Duration, fn func() (bool, error)) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -270,7 +307,11 @@ func pollOn(ctx context.Context, wake <-chan struct{}, fn func() (bool, error)) 
 			return ctx.Err()
 		case <-wake:
 			wake = nil // consume EOF only once, even if QEMU is still busy
-		case <-time.After(50 * time.Millisecond):
+			// Once the relay drains, a nearly complete QMP transition
+			// should not cost another full pre-copy polling interval.
+			delay = time.Millisecond
+		case <-time.After(delay):
+			delay = min(2*delay, pollInterval)
 		}
 	}
 }

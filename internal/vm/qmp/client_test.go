@@ -20,12 +20,17 @@ const ok = `{"return":{}}`
 // and between a command and its reply.
 func monitor(t *testing.T, op, args, reply string) *Client {
 	t.Helper()
+	return monitorWithGreeting(t, greeting, op, args, reply)
+}
+
+func monitorWithGreeting(t *testing.T, hello, op, args, reply string) *Client {
+	t.Helper()
 	return New(func(ctx context.Context) (net.Conn, error) {
 		c, s := net.Pipe()
 		go func() {
 			defer s.Close()
 			dec := json.NewDecoder(s)
-			fmt.Fprintln(s, greeting)
+			fmt.Fprintln(s, hello)
 			for _, cmd := range []string{"qmp_capabilities", op} {
 				var req struct {
 					Execute   string
@@ -50,6 +55,45 @@ func monitor(t *testing.T, op, args, reply string) *Client {
 		}()
 		return c, nil
 	})
+}
+
+func TestCheckLiveMigration(t *testing.T) {
+	const old = `{"QMP":{"version":{"qemu":{"major":8,"minor":1,"micro":5}}}}`
+	const fixed = `{"QMP":{"version":{"qemu":{"major":9,"minor":0,"micro":0}}}}`
+	const tcg = `{"return":{"enabled":false,"present":true}}`
+	for _, tc := range []struct{ name, hello, reply, want string }{
+		{"old TCG with KVM available", old, tcg, ErrLiveMigrationUnsupported.Error()},
+		{"old KVM", old, `{"return":{"enabled":true,"present":true}}`, ""},
+		{"first fixed TCG", fixed, tcg, ""},
+		{"new TCG", greeting, `{"return":{"enabled":false,"present":false}}`, ""},
+		{"unknown accelerator", greeting, `{"return":{"present":true}}`, "missing enabled flag"},
+		{"unknown TCG version", `{"QMP":{}}`, tcg, "missing QEMU major version"},
+		{"query failed", greeting, `{"error":{"class":"GenericError","desc":"unavailable"}}`, "unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := monitorWithGreeting(t, tc.hello, "query-kvm", "", tc.reply)
+			calls := 0
+			c := New(func(ctx context.Context) (net.Conn, error) {
+				calls++
+				return m.dial(ctx)
+			})
+			err := c.CheckLiveMigration(t.Context())
+			if calls != 1 || (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("connections=%d, error=%v, want %q", calls, err, tc.want)
+			}
+			if errors.Is(err, ErrLiveMigrationUnsupported) != (tc.want == ErrLiveMigrationUnsupported.Error()) {
+				t.Fatalf("wrong compatibility error: %v", err)
+			}
+		})
+	}
+}
+
+func TestFrozenMigrationOnOlderTCG(t *testing.T) {
+	const uri = "unix:/vm/send"
+	m := monitorWithGreeting(t, `{"QMP":{"version":{"qemu":{"major":8}}}}`, "migrate", `{"uri":"unix:/vm/send"}`, ok)
+	if err := m.Migrate(t.Context(), uri); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCommands(t *testing.T) {
@@ -120,7 +164,8 @@ func TestReportedDowntime(t *testing.T) {
 		{`{"return":{"status":"completed","downtime":0}}`, 0},
 		{`{"return":{"status":"completed","expected-downtime":300}}`, -1},
 	} {
-		state, ms, err := monitor(t, "query-migrate", "", tc.reply).MigrationWithDowntime(t.Context())
+		info, err := monitor(t, "query-migrate", "", tc.reply).QueryMigration(t.Context())
+		state, ms := info.Status, info.DowntimeMS
 		if err != nil || state != "completed" || (ms == nil) != (tc.want == -1) || ms != nil && *ms != tc.want {
 			t.Fatalf("response %s: state=%q, downtime=%v, err=%v", tc.reply, state, ms, err)
 		}
@@ -162,5 +207,53 @@ func TestCancellationClosesStream(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("leaked connection")
 		}
+	}
+}
+
+func TestSessionReusesNegotiationUntilCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	recovery := monitor(t, "query-status", "", `{"return":{"status":"running"}}`)
+	calls := 0
+	client, release := New(func(ctxDial context.Context) (net.Conn, error) {
+		calls++
+		if calls > 1 {
+			return recovery.dial(ctxDial)
+		}
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			dec := json.NewDecoder(s)
+			fmt.Fprintln(s, greeting)
+			for _, cmd := range []string{"qmp_capabilities", "query-migrate", "query-status"} {
+				var got request
+				if err := dec.Decode(&got); err != nil || got.Execute != cmd {
+					t.Errorf("want %q, got %q: %v", cmd, got.Execute, err)
+					return
+				}
+				fmt.Fprintln(s, event)
+				switch cmd {
+				case "qmp_capabilities":
+					fmt.Fprintln(s, ok)
+				case "query-migrate":
+					fmt.Fprintln(s, `{"return":{"status":"completed","ram":{"dirty-sync-count":5},"downtime":0}}`)
+				case "query-status":
+					cancel()
+					_, _ = io.Copy(io.Discard, s)
+				}
+			}
+		}()
+		return noDeadline{c}, nil
+	}).Session()
+	defer release()
+	info, err := client.QueryMigration(ctx)
+	if err != nil || info.Status != "completed" || info.RAM.DirtySyncs != 5 || info.DowntimeMS == nil || *info.DowntimeMS != 0 {
+		t.Fatalf("query-migrate: %+v, %v", info, err)
+	}
+	if _, err := client.Status(ctx); !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("cancelled session: %d dials, %v", calls, err)
+	}
+	if state, err := client.Status(t.Context()); err != nil || state != "running" || calls != 2 {
+		t.Fatalf("fresh status: %q, %d dials, %v", state, calls, err)
 	}
 }

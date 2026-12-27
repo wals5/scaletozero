@@ -74,9 +74,12 @@ func (l Local) args(dir string, s Spec) ([]string, error) {
 	}
 	accel := l.Accel
 	if accel == "tcg" {
-		// Software emulation is for development. Schedule all vCPUs on
-		// one translation thread to avoid secondary CPU timer stalls.
+		// Serialize timer setup when booting Linux. On incoming guests let
+		// vCPUs translate concurrently while the code cache is cold.
 		accel = "tcg,thread=single"
+		if s.Incoming && s.CPUs > 1 {
+			accel = "tcg,thread=multi"
+		}
 	}
 	args := []string{
 		"-no-user-config", "-nodefaults", "-no-reboot", "-only-migratable",

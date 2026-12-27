@@ -16,7 +16,7 @@
 | `make analytics-vm-test` | [Analytics environment](engines/analytics.md#run-in-a-vm), Docker, ldd and the VM tools below | Compare cold boot, template creation and repeated restores through the complete first SQL result. Reject cold fallback, stale data and engine restarts. |
 | `make integration` | Kubernetes 1.31 [envtest](https://book.kubebuilder.io/reference/envtest) binaries in `KUBEBUILDER_ASSETS` | Actual API server validation, conflicting resource versions, stable worker identity, unschedulable Pods, replacement after failure, eviction and UID-fenced deletion |
 | `make smoke` | Docker, curl, GNU timeout and a CA bundle | A read-only, non-root container with the supervisor as PID 1 exits through both API drain and SIGTERM |
-| `make vm-test` | x86-64 Linux, kernel build tools, QEMU with libslirp and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, scale-to-zero, template capture and restore, warm capacity, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
+| `make vm-test` | x86-64 Linux, kernel build tools, QEMU 9+ with libslirp for TCG and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, scale-to-zero, template capture and restore, warm capacity, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
 | `make oci-test` | VM tools, Docker, system Python 3 and ldd | Build an offline amd64 image, export it, verify Python and S3 jobs plus a live HTTP service across two wakes |
 | `make vm-bench` | Same VM tools as above | Five cold boots and five snapshot restores from zero, plus a separate warm-pool run |
 | `make vm-migration-bench` | Same VM tools as above | Seven live moves with a single HTTP response. Compare the largest application message gap with source downtime and total move time. |
@@ -126,6 +126,19 @@ On one shared Linux host with an AMD EPYC 9V74 and a four-core CPU quota, we ran
 
 **Warm reserve.** With one VM already ready, a separate submission reached its first GET in 97.85 ms (one sample). This keeps idle compute allocated. The test sets the periodic interval to one minute, blocks the first read, verifies replacement capacity within the two-worker limit, then releases the job and checks that the pool returns to one VM and closes the surplus forward.
 
+## Live migration compatibility
+
+A previous build running QEMU 8.1.5 under TCG reproduced a guest kernel panic after five RAM dirty bitmap synchronizations. In a separate diagnostic run, we held the source in `postmigrate` and the target in `paused` before the NIC switch. We compared 4 KiB guest physical pages from 1 MiB up to 512 MiB with QMP `pmemsave`. With a 1 GiB/s limit and a 2 ms downtime target, 33 of 130,816 pages differed on 8.1.5 after seven synchronizations. On 10.0.13, all pages matched after five synchronizations. The dump runs are excluded from the latency samples.
+
+This matches the [upstream TCG dirty tracking fix](https://github.com/qemu/qemu/commit/03bfc2188f061aa8381403f9280555f4e22c35a2) in QEMU 9.0. A cached writable translation could survive a dirty bitmap reset, allowing a later write to escape pre-copy. The number of rounds alone cannot identify a safe migration. Six additional stress moves with QEMU 10.0.13 and the diagnostic bandwidth and downtime settings completed with 4–31 synchronizations per move and one uninterrupted response.
+
+On a machine with an older QEMU available, run the [compatibility test](../cmd/scaletozero/legacy_vm_test.go) after `make vm`. It boots the old emulator, holds an object transfer open, expects HTTP 409 and checks that the original worker completes it once and scales to zero.
+
+```bash
+STZ_TEST_LEGACY_QEMU=/path/to/qemu-8-system-x86_64 \
+  go test -count=1 -tags vmtest -run '^TestVMLegacyTCGRejected$' ./cmd/scaletozero
+```
+
 ## Live migration latency
 
 The [migration benchmark](../cmd/scaletozero/migration_vm_test.go) opens one streaming HTTP response through the public service endpoint. The guest flushes a numbered message every 10 ms. Before each move the client records the largest gap over 100 intervals. It then measures the largest interval spanning the migration API call, including the first complete interval after the response. All gaps use the receiving client's monotonic clock. The test verifies consecutive messages through the final count, a single invocation, an unchanged VM UID, alternating hosts and eventual scale-to-zero.
@@ -144,7 +157,43 @@ STZ_MIGRATION_HOSTS=/etc/stz/nodes.json make vm-migration-bench
 
 The `client_max_gap_ms` includes the normal message period, scheduling delays, forwarding, guest execution and any TCP stalls. Compare with `baseline_max_ms` for context. QEMU reports its own `qmp_downtime_ms` during transfer. Neither number should be subtracted from the other. The controller reports [move phases](vm.md#how-forwarding-survives-a-move) in microseconds. The benchmark checks that they sum to `total_us` and requires a QEMU downtime measurement.
 
+The controller and benchmark client run in the same process, even with remote nodes. `cutover_gap_ms` is the interval between the last tick received before NIC commit and the first one received at or after it. The client measures that interval with its monotonic clock and uses `switched_at` to split it into `before_switch_ms` and `after_switch_ms`. A larger gap can occur elsewhere in the request. `first_tick_minus_running_ms` is the signed offset of that same first tick from the controller's confirmation of `running`. It can be negative if a buffered tick arrives early or the QMP reply arrives late. `api_ms` times the complete control request including maintenance release.
+
 ### Observed migration timings
+
+We alternated eight batches of five moves in the order A B B A B A A B. A was commit `548e2fd` with the same timestamps added. B reused QMP connections, shortened polling during cutover and ran incoming multi-vCPU guests with parallel TCG translation. Both used a 50 ms downtime target, the same kernel and initramfs, QEMU 10.0.13, two vCPUs, 512 MiB and two mTLS daemons on one shared AMD EPYC 9V74 host with a four-core quota. The test kept one response open per batch. [All 40 moves](measurements/cutover.csv) completed with consecutive messages and no replay. KVM and physical inter-host networking were unavailable.
+
+| Interval in ms | A · previous | B · optimized |
+| --- | ---: | ---: |
+| Largest gap in 100 intervals before migration | 96.89 | 32.35 |
+| **Largest gap during the request** | **216.08** | **182.58** |
+| Worst such gap in 20 moves | 834.34 | 394.73 |
+| **Gap spanning NIC commit** | **209.85** | **182.58** |
+| Last client tick to commit | 43.00 | 48.47 |
+| Commit to next client tick | 177.82 | 104.95 |
+| QEMU source downtime | 10.50 | 10.50 |
+| Controller preparation | 156.79 | 153.73 |
+| Transfer including verification | 716.37 | 627.01 |
+| Both state checks within transfer | 24.75 | 28.22 |
+| NIC commit | 0.056 | 0.077 |
+| Commit to return of `cont` | 5.90 | 2.17 |
+| Commit to confirmation of `running` | 11.44 | 4.89 |
+| First tick relative to that confirmation | 159.73 | 99.76 |
+| Source cleanup | 6.75 | 8.94 |
+| Controller total through cleanup | 848.90 | 811.71 |
+| Complete API call | 1014.74 | 999.47 |
+
+Rows are independent medians except the worst case. The improvement was concentrated **after** commit. Verification was slightly slower in the median. The host showed substantial jitter even before migration, and after the first move B also ran the next source with parallel TCG. These measurements describe the combined change on this host. They cannot establish an isolated speedup for each change or predict KVM latency.
+
+Running `make vm-migration-bench` separately without the extra gateway probe gave a **225.84 ms** median gap across commit in seven moves. Median source downtime was 19 ms, the largest gap per request had a median of 254.69 ms, and the worst gap was 495.11 ms. All seven moves kept one stream open. This run illustrates the variability between batches.
+
+**Where the next message waits.** For batch 3, move 4, QEMU reported 8 ms of downtime. The client observed a 119.681 ms gap. The last tick arrived 36.142 ms before commit, including 21.485 ms of verification and 0.052 ms of switching. The controller then took 6.590 ms to confirm `running`. Another 76.730 ms elapsed before the gateway received tick 728, which reached the client 0.219 ms later. Most of this pause occurred before the gateway had business data to forward.
+
+A temporary probe on the test gateway timestamped the first complete numbered HTTP chunk it could identify from the new NIC and paired it with the client read of that sequence. The last three CSV columns contain these optional observations. Blank fields indicate a missing or out-of-window match. In 18 optimized moves the two frame durations summed to the first post-commit tick time within 10 µs. In those samples the median offset from `running` to the frame was **96.32 ms** and the median from frame to client was **0.45 ms**. The worker and production gateway require no HTTP message inspection for migration.
+
+A separate four-move diagnostic enabled QEMU's `translate_block` trace. Three targets logged 6,789–14,374 block translations by the first observed heartbeat frame. One delivered a frame before the controller confirmed `running`, with only four translations logged. The destination starts with a cold translation cache. Guest scheduling, pending packets, TCP and host contention can all affect this interval. Trace overhead and buffering preclude attributing the full interval to translation. These four runs are excluded from the table.
+
+### Earlier migration experiments
 
 We ran the same 2-vCPU, 512 MiB guest with QEMU 10.0.13, Linux 6.12.60 and two mTLS daemons on one shared Linux host. The host exposed neither `/dev/kvm` nor nested virtualization extensions, so these runs used single-threaded TCG. The workload was a light HTTP stream with no additional CPU or memory stress. Physical inter-host latency and high dirty-page rates remain unmeasured.
 
@@ -185,7 +234,7 @@ The [policy tests](../internal/scaling/pressure/policy_test.go) use explicit tim
 
 [The VM CI workflow](../.github/workflows/vm.yml) builds the guest and runs the race detector with the `vmtest` tag. The network tests verify frame boundaries, stale link fencing, aborted switches, router MAC continuity and release of every loopback listener. `go test -race -tags=vmtest -count=20 ./internal/vm/network` repeats those checks without needing a guest kernel.
 
-[The live migration test](../internal/vmruntime/live_test.go) reuses one raw TCP socket for all probes. It injects a failure during RAM transfer and then completes two moves. The object fixture requires a single GET and PUT and compares the full output. Each move logs the longest HTTP exchange. The test also verifies CPU and memory changes, busy reclaim refusal, resource persistence and drain. [The controller test](../cmd/scaletozero/vm_test.go) drives the job and VM APIs through two cold starts.
+[The live migration test](../internal/vmruntime/live_test.go) reuses one raw TCP socket for all probes. It interrupts the RAM transfer, then drops the monitor connection after the destination accepts `cont`. A fresh status query verifies that the target is running. The test completes both moves. The object fixture requires a single GET and PUT and compares the full output. Each move logs the longest HTTP exchange. The test also verifies CPU and memory changes, busy reclaim refusal, resource persistence and drain. [The controller test](../cmd/scaletozero/vm_test.go) drives the job and VM APIs through two cold starts.
 
 | Fault or transition | Check |
 | --- | --- |

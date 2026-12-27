@@ -47,7 +47,7 @@ func TestMigrationPollConsumesOneWakeAndHonorsCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	calls := 0
-	err := pollOn(ctx, wake, func() (bool, error) {
+	err := pollOn(ctx, wake, pollInterval, func() (bool, error) {
 		calls++
 		if calls == 3 {
 			cancel()

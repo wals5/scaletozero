@@ -9,6 +9,29 @@ permissions:
 jobs:
   tcp-continuity:
     runs-on: ubuntu-24.04
+    # Live TCG pre-copy needs QEMU >= 9. Ubuntu 24.04 ships 8.2.
+    container: debian:trixie
+    timeout-minutes: 35
+    steps:
+      - name: Install build tools and QEMU
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 xz-utils zstd build-essential \
+            qemu-system-x86 ipxe-qemu libslirp0 flex bison bc libelf-dev libssl-dev
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.3'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/scaletozero
+          key: guest-trixie-amd64-${{ hashFiles('vm/guest/kernel.config', 'vm/guest/build-kernel.sh') }}
+      - name: Check live migration over mTLS using TCG
+        run: STZ_MIGRATION_TRIALS=3 make vm-test
+
+  oci-and-legacy-tcg:
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +46,10 @@ jobs:
         with:
           path: ~/.cache/scaletozero
           key: guest-amd64-${{ hashFiles('vm/guest/kernel.config', 'vm/guest/build-kernel.sh') }}
-      - name: Check live migration over mTLS using TCG
-        run: make vm-test
       - name: Build an offline Python image and restore it from zero
         run: make oci-test
+      - name: Check that older TCG rejects live migration
+        run: |
+          make vm-initrd
+          STZ_TEST_LEGACY_QEMU="$(command -v qemu-system-x86_64)" \
+            go test -count=1 -tags vmtest -run '^TestVMLegacyTCGRejected$' ./cmd/scaletozero

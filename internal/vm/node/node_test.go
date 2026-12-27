@@ -30,7 +30,7 @@ func TestLaunchArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, element := range []string{"tcg,thread=single", "-S", "-incoming", "defer", "-only-migratable", "virtio-balloon-pci,deflate-on-oom=on,free-page-reporting=on", "512M", "4", "name=opt/stz/config,file=" + dir + "/config"} {
+	for _, element := range []string{"tcg,thread=multi", "-S", "-incoming", "defer", "-only-migratable", "virtio-balloon-pci,deflate-on-oom=on,free-page-reporting=on", "512M", "4", "name=opt/stz/config,file=" + dir + "/config"} {
 		if !slices.Contains(args, element) {
 			t.Errorf("missing %q", element)
 		}
@@ -46,6 +46,22 @@ func TestLaunchArguments(t *testing.T) {
 	var saved guest.Config
 	if err != nil || json.Unmarshal(data, &saved) != nil || saved.Token != spec.Guest.Token || !slices.Equal(saved.Args, spec.Guest.Args) {
 		t.Fatal("invalid guest configuration")
+	}
+	for _, tc := range []struct {
+		accel    string
+		cpus     int
+		incoming bool
+		want     string
+	}{
+		{"tcg", 2, false, "tcg,thread=single"},
+		{"tcg", 1, true, "tcg,thread=single"},
+		{"kvm", 2, true, "kvm"},
+	} {
+		local.Accel, spec.CPUs, spec.Incoming = tc.accel, tc.cpus, tc.incoming
+		args, err := local.args(dir, spec)
+		if err != nil || !slices.Contains(args, tc.want) {
+			t.Errorf("accelerator %+v: %v %v", tc, args, err)
+		}
 	}
 	spec.MAC += ",addr=0"
 	if _, err := local.args(dir, spec); err == nil {

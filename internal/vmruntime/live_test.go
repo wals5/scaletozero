@@ -81,6 +81,8 @@ func TestLiveMigration(t *testing.T) {
 	nodes := startNodes(t)
 	fault := &faultHost{Host: nodes["b"]}
 	nodes["fault"] = fault
+	lost := &faultHost{Host: nodes["b"], dropStatus: true}
+	nodes["b"] = lost
 	task := protocol.Task{ID: "migration", Attempt: protocol.NewID(), Input: "inputs/large"}
 	task.Output = protocol.OutputKey(task.ID, task.Attempt)
 	store := newTransfer(t, task)
@@ -159,6 +161,9 @@ func TestLiveMigration(t *testing.T) {
 		t.Fatal("busy memory reclaim", err)
 	}
 	store.move(t, r, w, &probe, "b")
+	if !lost.triggered.Load() {
+		t.Fatal("did not interrupt the monitor after cont")
+	}
 	if got, err := r.Resources(ctx, w.ID, w.UID); err != nil || got.Size != (Size{1, 384}) {
 		t.Fatal("resources changed after migration", got, err)
 	}
@@ -319,10 +324,11 @@ func newTransfer(t *testing.T, task protocol.Task) *transfer {
 	return s
 }
 
-// faultHost only interferes with the disposable destination's migration stream.
+// faultHost interrupts either pre-copy or the first status check after cont.
 type faultHost struct {
 	node.Host
-	triggered atomic.Bool
+	triggered  atomic.Bool
+	dropStatus bool
 }
 
 func (f *faultHost) Launch(ctx context.Context, spec node.Spec) (node.Machine, error) {
@@ -330,20 +336,40 @@ func (f *faultHost) Launch(ctx context.Context, spec node.Spec) (node.Machine, e
 	if err != nil {
 		return nil, err
 	}
-	return &faultMachine{m, &f.triggered}, nil
+	return &faultMachine{m, f}, nil
 }
 
 type faultMachine struct {
 	node.Machine
-	triggered *atomic.Bool
+	fault *faultHost
 }
 
 func (f *faultMachine) Dial(ctx context.Context, channel string) (net.Conn, error) {
 	c, err := f.Machine.Dial(ctx, channel)
-	if err == nil && channel == node.Receive {
-		return &cutAfter{c, 1 << 20, f.triggered}, nil
+	if err != nil {
+		return nil, err
 	}
-	return c, err
+	if f.fault.dropStatus && channel == node.QMP {
+		return &loseStatus{Conn: c, triggered: &f.fault.triggered}, nil
+	}
+	if !f.fault.dropStatus && channel == node.Receive {
+		return &cutAfter{c, 1 << 20, &f.fault.triggered}, nil
+	}
+	return c, nil
+}
+
+type loseStatus struct {
+	net.Conn
+	triggered *atomic.Bool
+	continued bool
+}
+
+func (c *loseStatus) Write(p []byte) (int, error) {
+	if c.continued && bytes.Contains(p, []byte("\"query-status\"")) && c.triggered.CompareAndSwap(false, true) {
+		return 0, io.ErrClosedPipe
+	}
+	c.continued = bytes.Contains(p, []byte("\"cont\""))
+	return c.Conn.Write(p)
 }
 
 type cutAfter struct {

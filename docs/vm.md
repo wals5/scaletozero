@@ -6,7 +6,7 @@ The controller keeps one logical worker ID, UID, gateway and guest MAC for each 
 
 ## Build the guest
 
-Use an x86-64 Linux host with Go 1.24+, GCC, Make, binutils, flex, bison, m4, bc, libelf and OpenSSL development headers, Python 3, curl, xz and CA certificates. Install QEMU with a userspace networking backend and the stream netdev. The development test uses QEMU 10.0.13 with libslirp.
+Use an x86-64 Linux host with Go 1.24+, GCC, Make, binutils, flex, bison, m4, bc, libelf and OpenSSL development headers, Python 3, curl, xz and CA certificates. Install QEMU with a userspace networking backend and the stream netdev. **Live migration with TCG requires a QEMU 9.0 or newer source.** Use compatible QEMU builds and the same device layout on both nodes. The development test uses QEMU 10.0.13 with libslirp.
 
 ```bash
 make vm
@@ -21,7 +21,7 @@ The outputs are `bin/vm/bzImage` and `bin/vm/initramfs.cpio.gz`. [The initramfs]
 
 ## Start one local VM pool
 
-The local VM mode launches QEMU on the controller machine. KVM is the default accelerator and requires access to `/dev/kvm`. Select `--vm-accel=tcg` for development. The emulator schedules virtual CPUs on a single translation thread to avoid guest timer stalls. CPU hotplug still changes the online CPU count. Use KVM to measure parallel performance. Provide the S3 variables described in the [quick start](../README.md#s3-and-kubernetes) and use a bucket containing `inputs/hello.txt`.
+The local VM mode launches QEMU on the controller machine. KVM is the default accelerator and requires access to `/dev/kvm`. Select `--vm-accel=tcg` for development. TCG uses one translation thread during cold boot to avoid stalls during secondary CPU timer setup. A multi-vCPU guest arriving by live migration or snapshot restore has already booted. Its vCPUs can run in parallel while QEMU rebuilds its translation cache. CPU hotplug still changes the online CPU count. Use KVM to measure parallel performance. Provide the S3 variables described in the [quick start](../README.md#s3-and-kubernetes) and use a bucket containing `inputs/hello.txt`.
 
 ```bash
 export STZ_API_TOKEN="$(openssl rand -hex 32)"
@@ -251,16 +251,28 @@ Each worker owns an isolated [userspace gateway](../internal/vm/network). An ind
 | Engine → object store | The guest at `10.0.2.15/24` sends frames through its virtio NIC. The gateway at `10.0.2.2` retains outbound TCP mappings. DNS uses `10.0.2.3`. |
 | Controller → nodes | Separate mutually authenticated TLS streams carry Ethernet frames, QMP control, migration bytes and machine lifetime. Each node keeps QMP and migration listeners on private Unix sockets. |
 
-1. **Prepare.** Reserve the worker against drain, start the destination with incoming migration deferred and execution paused, and attach its NIC as a standby. Source traffic continues.
+1. **Prepare.** Check the source QMP greeting and the active accelerator with `query-kvm`. Reserve the worker against drain, start the destination with incoming migration deferred and execution paused, and attach its NIC as a standby. Source traffic continues.
 2. **Copy.** QEMU pre-copies memory while work runs. The controller relays the migration stream between authenticated endpoints. The final stop transfers remaining RAM, device and CPU state, including Linux TCP sockets.
 3. **Switch.** Wait for the source to report `postmigrate` and the destination to report `paused`. Change the forwarding destination between complete frames, fence the old NIC, resume the destination and reap the source.
-4. **Recover or release.** A failure before the switch discards the target. The controller retries lost monitor replies and verifies that the source is running. If neither QMP nor the supervisor can confirm recovery, the controller retires that guest so the queue can retry. After the switch the old source stays fenced. During scale-to-zero the guest drains, powers off and releases its node lease, gateway process, listeners and socket directories. Reusing a stale UID cannot delete a new VM.
+4. **Recover or release.** A failure before the switch discards the target. The controller retries lost monitor replies and verifies that the source is running. If neither QMP nor the supervisor can confirm recovery, the controller retires that guest so the queue can retry. After the switch the old source stays fenced. If the resume reply or the following status check fails, the controller can still confirm `running` on a fresh monitor connection without repeating `cont`. During scale-to-zero the guest drains, powers off and releases its node lease, gateway process, listeners and socket directories. Reusing a stale UID cannot delete a new VM.
 
-For live moves, the controller requests a 50 ms stop-and-copy target from QEMU. Heavy writes can require more pre-copy rounds or exhaust the three-minute migration timeout. The existing recovery rules apply. The end of the state stream triggers an immediate progress check. The controller still verifies both VM states before switching.
+For live moves the controller requests a 50 ms stop-and-copy target. Heavy writes can require more pre-copy rounds or exhaust the three-minute timeout. Each side reuses a dedicated QMP connection for sequential commands during the move. State stream EOF triggers an immediate check. During cutover, retries start at 1 ms and back off to the normal 50 ms interval. EOF alone never authorizes the switch.
 
-`GET /v1/vms` reports `last_migration` after a successful move. The controller measures reservation and destination launch (`prepare_us`), state transfer through verification of both VMs (`transfer_us`), NIC and host switch (`switch_us`), destination resume (`resume_us`) and source teardown (`cleanup_us`). Their sum, `total_us`, ends before the deferred maintenance release and HTTP response. A failed move leaves the previous successful sample intact.
+**Source compatibility.** Older TCG can lose writes during repeated dirty-page synchronization. Both manual and automatic moves check the actual source before reserving the worker or launching a target. The API returns HTTP 409 for TCG below major version 9, including builds with unverified downstream backports. The worker continues serving on its original host. An available KVM device is insufficient if QEMU is running TCG. Active KVM and frozen template capture do not use this version check. See the [memory comparison](testing.md#live-migration-compatibility).
 
-When available, `qmp_downtime_ms` is the source QEMU's downtime within transfer, in **milliseconds**. The destination can still be paused at that point. Use the [continuous response benchmark](testing.md#live-migration-latency) to measure the gap a client experiences.
+### Migration timing
+
+`GET /v1/vms` reports `last_migration` after a successful move. Failed moves preserve the previous sample. The following five consecutive controller durations sum to `total_us`.
+
+| Field | Interval |
+| --- | --- |
+| `prepare_us` | Admission checks, reservation, target launch and standby NIC attachment |
+| `transfer_us` | Incoming setup through state copy, both QMP state checks and relay shutdown. `verify_us` measures the checks inside this interval, starting when the source reports completion. |
+| `switch_us` | End of transfer through successful NIC commit. `switched_at` is the controller timestamp at this boundary. |
+| `resume_us` | Commit through confirmation of `running` on the target. `continue_us` measures the portion through the return of `cont`. |
+| `cleanup_us` | Confirmation through source teardown |
+
+The maintenance release and HTTP reply follow `total_us`. `dirty_syncs` counts QEMU RAM dirty bitmap synchronizations when available. The source measures `qmp_downtime_ms` in **milliseconds** inside the transfer. The destination can still be paused when this measurement ends. The [stream benchmark](testing.md#live-migration-latency) records the complete API call and the client-visible pause separately.
 
 **Continuity has limits.** A move can delay packets and trigger TCP retransmission. Timeouts shorter than the pause can break an application session. Loss of the controller, gateway, active tunnel or source host is outside the planned migration guarantee. The node lease ends on controller disconnect. Recovery uses the persistent queue and new attempts. The gateway carries workload traffic, so size its bandwidth for both object transfers and concurrent migration.
 

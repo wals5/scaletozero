@@ -48,28 +48,52 @@ func (h *stagedHost) Launch(ctx context.Context, s node.Spec) (node.Machine, err
 	return &stagedMachine{Machine: m, host: h, proceed: make(chan struct{})}, nil
 }
 
+func (m *stagedMachine) hold(ctx context.Context) error {
+	select {
+	case m.host.waiting <- m:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-m.proceed:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (m *stagedMachine) Dial(ctx context.Context, channel string) (net.Conn, error) {
-	// The first destination QMP query after Receive checks for paused
-	// state just before the switch commits. The source is in postmigrate.
-	hold := channel == node.Receive && !m.host.afterCopy ||
-		channel == node.QMP && m.receiving && m.host.afterCopy
 	if channel == node.Receive {
 		m.receiving = true
-	}
-	if hold {
-		m.receiving = false
-		select {
-		case m.host.waiting <- m:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		select {
-		case <-m.proceed:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		if !m.host.afterCopy {
+			if err := m.hold(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return m.Machine.Dial(ctx, channel)
+	c, err := m.Machine.Dial(ctx, channel)
+	if err == nil && channel == node.QMP && m.host.afterCopy {
+		return &stagedMonitor{c, m, ctx}, nil
+	}
+	return c, err
+}
+
+type stagedMonitor struct {
+	net.Conn
+	m   *stagedMachine
+	ctx context.Context
+}
+
+func (c *stagedMonitor) Write(p []byte) (int, error) {
+	// The first command on this session after Receive checks the target
+	// just before NIC commit. The source already confirmed postmigrate.
+	if c.m.receiving {
+		c.m.receiving = false
+		if err := c.m.hold(c.ctx); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Write(p)
 }
 
 // Drop one monitor connection after source stop and before its recovery.
@@ -202,14 +226,11 @@ func TestVMNodeFailures(t *testing.T) {
 	if state, err := monitor(source.running).Status(request); err != nil || state != "postmigrate" {
 		t.Fatal("expected stopped source before cutover:", state, err)
 	}
-	if err := waitState(request, monitor(paused.Machine), "paused"); err != nil {
-		t.Fatal(err)
-	}
 	b.Stop()
 	checkReleased(t, b.Dir, destPID)
 	onSource.interrupt.Store(true)
 	close(paused.proceed)
-	if err := <-done; !errors.Is(err, syscall.ECONNREFUSED) {
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "waiting for paused") {
 		t.Fatal("target lost before cutover:", err)
 	}
 	if onSource.interrupt.Load() {
