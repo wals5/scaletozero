@@ -14,6 +14,7 @@
 | `make e2e` | Go, Python 3.9+, Linux procfs and file leases in the temporary directory or `/dev/shm` | Process cleanup, controller crashes, storage faults, multi-slot dispatch, custom engines, drain and scale-to-zero |
 | `make analytics-test` | [Python dependencies and Java 17 or 21](engines/analytics.md) | Real DuckDB and local Spark queries over a loopback S3 fixture, changed objects across wakes, error recovery and process cleanup |
 | `make analytics-vm-test` | [Analytics environment](engines/analytics.md#run-in-a-vm), Docker, ldd and the VM tools below | Compare cold boot, template creation and repeated restores through the complete first SQL result. Reject cold fallback, stale data and engine restarts. |
+| [`make sql-migration-test`](#live-migration-during-sql) | Analytics VM tools, Python with SQLite and NumPy for the DuckDB UDF | Execute long SQL on SQLite, DuckDB and Spark across two live moves. Check one client socket, one execution per query, follow-up results and idle shutdown. |
 | `make integration` | Kubernetes 1.31 [envtest](https://book.kubebuilder.io/reference/envtest) binaries in `KUBEBUILDER_ASSETS` | Actual API server validation, conflicting resource versions, stable worker identity, unschedulable Pods, replacement after failure, eviction and UID-fenced deletion |
 | `make smoke` | Docker, curl, GNU timeout and a CA bundle | A read-only, non-root container with the supervisor as PID 1 exits through both API drain and SIGTERM |
 | `make vm-test` | x86-64 Linux, kernel build tools, QEMU 9+ with libslirp for TCG and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, scale-to-zero, template capture and restore, warm capacity, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
@@ -144,6 +145,43 @@ On a machine with an older QEMU available, run the [compatibility test](../cmd/s
 STZ_TEST_LEGACY_QEMU=/path/to/qemu-8-system-x86_64 \
   go test -count=1 -tags vmtest -run '^TestVMLegacyTCGRejected$' ./cmd/scaletozero
 ```
+
+## Live migration during SQL
+
+Use the [analytics VM prerequisites](engines/analytics.md#run-in-a-vm) with QEMU 9+ for TCG. The full run needs Python 3.10–3.12 with SQLite, Java 17 or 21, Docker, a C compiler and the VM build tools. The DuckDB test adds NumPy for Python scalar functions. The example service and its regular image have no such dependency.
+
+```bash
+python3 -m pip install -r examples/analytics/requirements.txt numpy==2.2.6
+make sql-migration-test
+```
+
+For a single engine use `make sql-migration-test SQL_ENGINE=sqlite`, `SQL_ENGINE=duckdb` or `SQL_ENGINE=spark`. SQLite needs only the Python standard library in the guest. The runner builds and removes an image per engine. To reuse packed test guests, set `SQL_IMAGE_DIR` to a directory containing `<engine>.cpio.gz` built with [`analytics_image.py --migration`](../tests/analytics_image.py) and `stz image build`. The ordinary DuckDB example image lacks NumPy. Each Go test runs with the race detector and a 30-minute timeout. Spark can take several minutes under TCG.
+
+The [test client](../cmd/scaletozero/sql_migration_test.go) opens one TCP socket to the public HTTP endpoint, executes a warm-up query and keeps that socket through both moves. The [guest fixture](../tests/sql_migration.py) registers a scalar function inside each real SQL engine. The runtime, proxy and supervisor have no SQL hooks.
+
+1. Execute `SELECT sleep(12), 6*7`. Only the SQL function can signal that execution has started. Its outbound HTTP call stays open until the test releases it.
+2. Wait four seconds, longer than the three-second idle timeout. Verify one active request and no drain. Move A → B and confirm the same VM UID on B before releasing the function.
+3. Require the result `[0, 42]`, then run `SELECT 40+3` on the same socket and require `43`. Check the engine instance marker and consecutive query counts. A duplicate function entry fails the test.
+4. Repeat B → A. Leave the client socket open and wait for the VM inventory to reach zero.
+
+The function waits at least 12 seconds and extends the wait if migration takes longer. Query time includes SQL preparation and that wait. It cannot measure the client-visible pause. Use the [heartbeat benchmark](#live-migration-latency) for that. The test runs two node daemons on one Linux host. Coverage is limited to synchronous HTTP. Spark runs in local mode. Distributed Spark and native database sessions require separate testing.
+
+### Observed SQL moves
+
+All six queries returned `[0, 42]` and all six follow-ups returned `43`. Each engine used a single client connection across both moves. Each long query entered the function once. Each guest was removed after the final idle interval.
+
+| Engine | Move | Migration total | QEMU source downtime | Long query round trip |
+| --- | --- | ---: | ---: | ---: |
+| SQLite 3.53.1 | A → B | 3.039 s | 20 ms | 12.266 s |
+| SQLite 3.53.1 | B → A | 3.788 s | 34 ms | 12.427 s |
+| DuckDB 1.4.3 | A → B | 8.133 s | 9 ms | 13.103 s |
+| DuckDB 1.4.3 | B → A | 8.364 s | 38 ms | 13.762 s |
+| Spark 4.0.1 | A → B | 20.678 s | 22 ms | 63.794 s |
+| Spark 4.0.1 | B → A | 23.434 s | 7 ms | 32.334 s |
+
+These are single observations with QEMU 10.0.13 TCG on one shared Linux host, with the Go race detector enabled and other tests running concurrently. Each guest had two vCPUs and 1 GiB of RAM for SQLite or DuckDB, 4 GiB for Spark. The guest used Python 3.12 and Spark ran on OpenJDK 21. The round trip starts after the warm-up query, so the first long query can still include Python worker startup. KVM, separate physical machines and host failure were outside this run.
+
+Two temporary SQLite controls verified the assertions. Replacing the long expression with `SELECT 0, 6*7` produced the expected row but failed the entry check. Calling the function twice in one statement failed the duplicate check.
 
 ## Live migration latency
 

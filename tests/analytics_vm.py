@@ -1,4 +1,4 @@
-"""Time the first complete HTTP result from zero with real SQL engines in QEMU."""
+"""Measure first results from zero or test a live move during SQL execution in QEMU."""
 import argparse
 import contextlib
 from http.server import ThreadingHTTPServer
@@ -14,24 +14,32 @@ import uuid
 from urllib.request import urlopen
 
 from analytics_e2e import EXAMPLES, Storage, pool
-from analytics_image import build
+from analytics_image import ENGINES, build
 from local_cluster import BIN
 
 
 @contextlib.contextmanager
-def guest_image(engine, image_dir):
+def guest_image(engine, image_dir, *, migration=False):
     if image_dir:
         yield image_dir / f"{engine}.cpio.gz"
         return
     with tempfile.TemporaryDirectory() as directory:
         image = Path(directory) / f"{engine}.cpio.gz"
         tag = "stz-analytics-test:" + uuid.uuid4().hex
-        build(engine, tag)
+        build(engine, tag, migration=migration)
         try:
             subprocess.run([BIN / "stz", "image", "build", "--image", tag, "--output", image], check=True)
         finally:
             subprocess.run(["docker", "image", "rm", tag], check=True, stdout=subprocess.DEVNULL)
         yield image
+
+
+def test_migration(engine, image):
+    env = dict(os.environ, STZ_SQL_ENGINE=engine, STZ_SQL_INITRD=str(image.resolve(strict=True)),
+               STZ_SQL_MEMORY_MIB="4096" if engine == "spark" else "1024")
+    subprocess.run([env.get("GO", "go"), "test", "-race", "-count=1", "-timeout=30m", "-v",
+                    "-tags=vmtest,sqltest", "-run", "^TestSQLLiveMigration$", "./cmd/scaletozero"],
+                   cwd=BIN.parent, env=env, check=True)
 
 
 def phases_ms(vm, start, read, end):
@@ -139,11 +147,23 @@ def run(engine, mode, trials, store, tmp, image):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", choices=("duckdb", "spark"))
-    parser.add_argument("--trials", type=int, default=2)
+    parser.add_argument("--engine", choices=ENGINES)
+    parser.add_argument("--migration", action="store_true", help="run live SQL migration tests")
+    parser.add_argument("--trials", type=int, help="first-result samples per mode (default 2)")
     parser.add_argument("--mode", choices=("cold", "snapshot"))
     parser.add_argument("--image-dir", type=Path, help="reuse prebuilt ENGINE.cpio.gz files")
     args = parser.parse_args()
+    if args.migration:
+        if args.mode or args.trials is not None:
+            parser.error("--mode and --trials apply only to first-result timings")
+        for engine in ([args.engine] if args.engine else ENGINES):
+            with guest_image(engine, args.image_dir, migration=True) as image:
+                test_migration(engine, image)
+        raise SystemExit(0)
+    if args.engine == "sqlite":
+        parser.error("sqlite requires --migration")
+    if args.trials is None:
+        args.trials = 2
     if args.trials < 1:
         parser.error("trials must be positive")
     with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as store:

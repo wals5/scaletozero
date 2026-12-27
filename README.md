@@ -16,6 +16,7 @@
 | **Automatic wake on demand** | A live HTTP request waits for a ready slot at the same URL. A committed batch job wakes the same scheduler. Only jobs persist across controller restarts. |
 | **Engine-independent execution** | `compute_ctl` starts a foreground process, checks readiness and tracks active work. Use a synchronous HTTP service, an HTTP job handler or a stdin/stdout command. Keep durable data in object storage. Local caches must be disposable. |
 | **Fast startup with initialized snapshots** | Opt into `startup.mode: snapshot` for a cloneable VM. The first launch captures a ready engine before any request. Later workers can restore it with a fresh identity. Restarting the controller drops the template. |
+| **Live VM migration** | Move an active VM between node agents while its gateway stays reachable. An in-flight [HTTP SQL query](docs/testing.md#live-migration-during-sql) can finish on the destination over the original client connection. A brief pause is possible. |
 
 Each controller owns **one pool of interchangeable workers**. Choose a service or a job queue. A worker must be able to restart from empty local state. The [Spark example](docs/engines/analytics.md) runs a local driver. [Distributed Spark scheduling](docs/engines/spark.md), background jobs that return before finishing and controller high availability are outside this contract.
 
@@ -122,7 +123,16 @@ Use `make vm` to build the controller, node daemon, minimal x86-64 Linux kernel 
 | `--runtime=kubernetes` | One standalone Pod per worker | Automatic worker count, fixed Pod limits and UID-checked removal |
 | `--runtime=vm` | One QEMU guest per worker, locally or through mTLS node agents | Snapshots, a warm reserve, active resizing, standby and live migration |
 
-**Choose how a VM wakes.** The default is a cold boot. To keep zero idle VMs and reuse an initialized engine, set `startup.mode: snapshot` in YAML or pass `--vm-snapshot-dir=/existing/scratch/directory` to the controller. Check [engine compatibility](docs/vm.md#snapshot-restore) before enabling it. To keep one spare VM running, set `--vm-warm-pool=1` within the worker limit. A positive reserve prevents scale-to-zero.
+**What counts as idle?** The proxy holds a slot until the HTTP exchange ends. A sleeping SQL query keeps its worker busy even at zero CPU usage. An idle keep-alive socket holds no slot. The idle timer runs while the queue is empty and the worker has no active work. After `scaling.idleTimeout` (default `1m`), the controller drains workers above the warm reserve, requests termination and verifies removal.
+
+**Choose how to wake from zero.** The proxy accepts a request or the job queue signals a committed submission. The scheduler handles these events and also checks demand periodically. The next worker can start in two ways.
+
+| Wake path | What happens after idle shutdown |
+| --- | --- |
+| Cold start (default) | Start a fresh local process, Kubernetes Pod or VM and wait for engine readiness. |
+| [VM snapshot](docs/vm.md#snapshot-restore) | Set `startup.mode: snapshot` in YAML or pass `--vm-snapshot-dir=/existing/scratch/directory`. A new VM restores an initialized template captured before the first request. Previous SQL sessions end at shutdown. |
+
+Optional [VM standby](docs/vm.md#automatic-standby) reduces resources before the idle deadline. A positive `startup.warmPool` keeps spare VMs running, prevents scale-to-zero and cannot be combined with standby.
 
 **Time from zero VMs to the first complete SQL result.** The [DuckDB and Spark services](docs/engines/analytics.md#run-in-a-vm) open a database or session and execute `SELECT 1` before answering the readiness probe. The first request waits while the controller captures this state, then queries the current object. After idle shutdown, a new VM resumes the same initialized engine and reads the object again. Restarting the controller discards the template.
 
@@ -147,6 +157,8 @@ Choose the floor for the engine's working set and possible bursts. To adapt CPUs
 For a pool with bursts of work, enable [automatic VM standby](docs/vm.md#automatic-standby) with `--vm-standby-after=15s --vm-idle-cpus=1 --vm-idle-memory-mib=384 --idle-timeout=1m`. At the default ceiling the guest goes from **2 CPUs / 512 MiB → 1 CPU / 384 MiB → zero**. A task arriving during standby restores the same VM before dispatch.
 
 With two VM hosts, `POST /v1/vms/{id}/migrate` moves a running guest. `POST /v1/vms/{id}/resize` adjusts online vCPUs and effective memory. Both operations require the worker UID from `GET /v1/vms`. The manual resize API requires an idle guest to reduce memory. Only the active policy can reclaim memory during work, with a fresh reserve check at each step. [Automatic placement and balancing](docs/vm.md#capacity-and-automatic-migration) require host budgets. Automatic moves require full RAM. An explicit move of a pressure-reduced busy VM requires a new reserve check. Direct VM port forwards bypass activity accounting and are incompatible with service pools, snapshots, automatic resizing and standby.
+
+**Run a long query across a move.** [`make sql-migration-test`](docs/testing.md#live-migration-during-sql) runs SQLite, DuckDB and Spark `local[2]` in separate guests. Each engine executes `SELECT sleep(12), 6*7` during A → B and again during B → A. One client TCP socket carries both HTTP responses and the follow-up queries. In [six moves on one QEMU TCG host](docs/testing.md#observed-sql-moves), each long query ran once, returned `[0, 42]` and the next query returned `43`. Each guest scaled to zero after the last query. The test supplies the SQL function and engine adapters. It covers planned moves with a reachable controller and gateway. Native database protocols and abrupt host loss are outside this test.
 
 **Measure the pause with `make vm-migration-bench`.** Across [40 alternating moves](docs/testing.md#observed-migration-timings) on one shared TCG host, the median gap spanning the NIC switch fell from **210 to 183 ms**. QEMU reported **10.5 ms** of median source downtime in both groups. The worst optimized gap in that comparison was 395 ms. Every stream stayed connected. A separate seven-move run measured a 226 ms median gap across the switch.
 

@@ -97,6 +97,11 @@ func (api *vmController) startWithStore(holdRead int32, flags ...string) {
 }
 
 func (api *vmController) start(engine, env string, flags ...string) {
+	api.t.Helper()
+	api.startCommand([]string{engine}, env, flags...)
+}
+
+func (api *vmController) startCommand(command []string, env string, flags ...string) {
 	t := api.t
 	t.Helper()
 	t.Setenv("STZ_API_TOKEN", "api")
@@ -126,7 +131,8 @@ func (api *vmController) start(engine, env string, flags ...string) {
 		args = append(args, "--vm-kernel=../../bin/vm/bzImage", "--vm-initrd=../../bin/vm/initramfs.cpio.gz", "--vm-accel="+accel)
 	}
 	args = append(args, flags...)
-	c, err := parse(append(args, "--", engine))
+	args = append(args, "--")
+	c, err := parse(append(args, command...))
 	if err != nil {
 		t.Fatal(err)
 	}

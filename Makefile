@@ -78,9 +78,13 @@ oci-test: image vm-kernel
 	IMAGE="$(IMAGE)" python3 -B tests/oci_container.py
 	python3 -B tests/oci_vm.py
 
-.PHONY: analytics-test analytics-vm-test
+.PHONY: analytics-test analytics-vm-test sql-migration-test
 analytics-test: build
 	python3 -B tests/analytics_e2e.py
 
 analytics-vm-test: build vm-kernel
 	python3 -B tests/analytics_vm.py
+
+sql-migration-test: build vm-kernel
+	GO="$(GO)" python3 -B tests/analytics_vm.py --migration \
+		$(if $(SQL_ENGINE),--engine "$(SQL_ENGINE)") $(if $(SQL_IMAGE_DIR),--image-dir "$(SQL_IMAGE_DIR)")

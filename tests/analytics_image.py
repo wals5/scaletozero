@@ -12,6 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples/analytics"
 IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", "site-packages", "dist-packages")
+ENGINES = {"sqlite": [], "duckdb": ["duckdb"], "spark": ["pyspark", "py4j"]}
 
 
 def executable(name):
@@ -21,7 +22,7 @@ def executable(name):
     return Path(path)
 
 
-def populate(root, engine):
+def populate(root, engine, migration=False):
     def copy(source, dest=None):
         source = Path(source)
         target = root / (dest or str(source).lstrip("/"))
@@ -37,15 +38,21 @@ def populate(root, engine):
     copy(python, "usr/bin/python3")
     stdlib = Path(sysconfig.get_path("stdlib"))
     copy(stdlib, "usr/lib/" + stdlib.name)
-    copy(EXAMPLES / "server.py", "app/server.py")
-    copy(EXAMPLES / "sales.csv", "app/sales.csv")
-    packages = ["boto3", "botocore", "s3transfer", "jmespath", "python-dateutil", "six", "urllib3"]
-    packages += ["duckdb"] if engine == "duckdb" else ["pyspark", "py4j"]
+    packages = ENGINES[engine].copy()
+    if migration:
+        # The Go test supplies the SQL fixture as a Python command.
+        if engine == "duckdb":
+            packages.append("numpy")  # Required for Python scalar UDFs.
+    else:
+        copy(EXAMPLES / "server.py", "app/server.py")
+        copy(EXAMPLES / "sales.csv", "app/sales.csv")
+        packages += ["boto3", "botocore", "s3transfer", "jmespath", "python-dateutil", "six", "urllib3"]
     for name in packages:
         try:
             dist = importlib.metadata.distribution(name)
         except importlib.metadata.PackageNotFoundError:
-            raise SystemExit(f"Missing {name}. Run python3 -m pip install -r examples/analytics/requirements.txt")
+            requirements = "numpy==2.2.6" if name == "numpy" else "-r examples/analytics/requirements.txt"
+            raise SystemExit(f"Missing {name}. Run python3 -m pip install {requirements}")
         for item in dist.files:
             if ".." in item.parts or "__pycache__" in item.parts or item.suffix == ".pyc":
                 continue
@@ -84,7 +91,7 @@ def populate(root, engine):
             path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
 
 
-def build(engine, tag):
+def build(engine, tag, *, migration=False):
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise SystemExit("Packaging the local analytics environment requires Linux x86-64")
     executable("docker")
@@ -93,7 +100,7 @@ def build(engine, tag):
         executable("java")
     with tempfile.TemporaryDirectory() as folder:
         context = Path(folder)
-        populate(context / "rootfs", engine)
+        populate(context / "rootfs", engine, migration)
         spec = """FROM scratch
 COPY rootfs /
 ENV PATH=/usr/bin PYTHONPATH=/opt/packages PYTHONHOME=/usr PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
@@ -109,7 +116,10 @@ ENV JAVA_TOOL_OPTIONS="-Djava.net.preferIPv4Stack=true -XX:TieredStopAtLevel=1 -
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=["duckdb", "spark"])
+    parser.add_argument("engine", choices=ENGINES)
+    parser.add_argument("--migration", action="store_true", help="package the SQL migration test runtime")
     parser.add_argument("tag")
     args = parser.parse_args()
-    build(args.engine, args.tag)
+    if args.engine == "sqlite" and not args.migration:
+        parser.error("sqlite requires --migration")
+    build(args.engine, args.tag, migration=args.migration)
