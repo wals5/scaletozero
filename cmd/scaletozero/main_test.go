@@ -67,3 +67,24 @@ func TestShutdownPersistsPendingQueue(t *testing.T) {
 		t.Fatal(counts, err)
 	}
 }
+
+func TestDoctorChecksListenerConflictsBeforeStarting(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	for _, tc := range []struct{ flag, want string }{
+		{"--listen=127.0.0.1:99999", "management endpoint"},
+		{"--listen=" + busy.Addr().String(), "management endpoint"},
+		{"--engine-port=" + fmt.Sprint(busy.Addr().(*net.TCPAddr).Port), "engine endpoint"},
+	} {
+		c, err := parse([]string{"--adapter=service", "--compute-ctl=/bin/true", "--endpoint=127.0.0.1:0", tc.flag, "--", "/bin/true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := check(c); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: %v", tc.flag, err)
+		}
+	}
+}

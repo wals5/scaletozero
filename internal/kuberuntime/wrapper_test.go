@@ -104,22 +104,27 @@ func TestRevisionMismatch(t *testing.T) {
 	}
 }
 
+func checkRevisionMismatch(t *testing.T, ctx context.Context, core typedcorev1.CoreV1Interface, prior Config, id string) {
+	t.Helper()
+	next := prior
+	next.Revision = strings.Repeat("c", 40)
+	checkMismatch(t, ctx, core, prior, next, id, "revision")
+}
+
 // Exercise the AlreadyExists recovery path, pool discovery and cleanup
 // against the exact same name, namespace, pool and UID.
-func checkRevisionMismatch(t *testing.T, ctx context.Context, core typedcorev1.CoreV1Interface, prior Config, id string) {
+func checkMismatch(t *testing.T, ctx context.Context, core typedcorev1.CoreV1Interface, prior, next Config, id, reason string) {
 	t.Helper()
 	owner := newRuntime(t, core, prior)
 	original, err := owner.Create(ctx, id)
 	if err != nil || original.UID == "" {
 		t.Fatalf("prior worker: %+v %v", original, err)
 	}
-	next := prior
-	next.Revision = strings.Repeat("c", 40)
 	current := newRuntime(t, core, next)
 	conflict := func(op string, err error) {
 		t.Helper()
-		if err == nil || !strings.Contains(err.Error(), "revision") {
-			t.Fatalf("%s accepted an old revision or returned an unrelated error: %v", op, err)
+		if err == nil || !strings.Contains(err.Error(), reason) {
+			t.Fatalf("%s: expected %s mismatch, got %v", op, reason, err)
 		}
 	}
 	_, err = current.Create(ctx, id)
@@ -127,6 +132,7 @@ func checkRevisionMismatch(t *testing.T, ctx context.Context, core typedcorev1.C
 	_, err = current.List(ctx)
 	conflict("inventory", err)
 	conflict("delete", current.Delete(ctx, original))
+	conflict("withdraw pending", current.CancelPending(ctx, original))
 	if got, err := owner.List(ctx); err != nil || len(got) != 1 || got[0] != original {
 		t.Fatalf("lost prior worker: %+v %v", got, err)
 	}

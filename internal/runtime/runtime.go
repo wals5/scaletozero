@@ -15,6 +15,9 @@ type Instance struct {
 	Maintenance bool // temporarily skip dispatch and drain, retaining active claims
 }
 
+// List may overlap Create, Delete and CancelPending. Return an independent
+// snapshot. A completed mutation is confirmed by a later inventory read.
+// Implementations must respect cancellation so the pool can shut down.
 type Runtime interface {
 	List(ctx context.Context) ([]Instance, error)
 	Create(ctx context.Context, id string) (Instance, error)

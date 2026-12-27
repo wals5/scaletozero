@@ -9,11 +9,19 @@ The controller creates one standalone Pod per worker. Each allocation gets a fre
 - The controller connects directly to Pod IPs on TCP 9090. The kubelet checks `GET /readyz`. Management access remains available during drain. A Pod IP alone does not establish readiness. Restrict this HTTP traffic to a trusted, isolated network.
 - Pending workers occupy capacity until removed. The controller can withdraw a timed-out launch only if the API still shows a Pending Pod with no IP and no started worker container. The same UID and resource version must match at deletion. Only `Succeeded` and `Failed` phases confirm exit for a running Pod. Pods use `restartPolicy: Never` and stay visible to reconciliation through deletion. A successful delete request does not confirm process exit.
 
+## Restart a controller
+
+The controller checks the pool's Pods at startup and on every inventory read. A missing or different engine revision blocks adoption. For a new engine revision, use a different pool and job database.
+
+Changes to `--slots`, `--work-timeout`, `--cpu` or `--memory` preserve the queue revision. Existing workers keep the values they started with. Before changing these settings, stop new requests and run `stz wait --zero` with [`STZ_URL` pointing to the old controller](../../docs/usage.md#start-and-discover-a-controller). Then restart with the same database for a job pool. A mismatch in the worker image, command, arguments, CPU or memory settings reports a launch configuration error naming the Pod.
+
+If the API server creates a Pod but the reply is lost, the controller keeps the launch pending until a new inventory confirms the outcome. If the controller restarts while a Pod is waiting for scheduling, it can still withdraw the Pod after the startup timeout under the same checks as a newly created Pod.
+
 ## Use an existing engine image
 
 Set `--image` to your application image and `--wrapper-image` to the matching ScaleToZero image. An init container runs `/compute_ctl --install-dir=/stz`. It places a static supervisor on an emptyDir volume that the application mounts at `/stz`. The application container starts `/stz/compute_ctl` with the explicit engine argv. This reserves the `/stz` mount. The image entrypoint is overridden.
 
-For a Python filter use `--adapter=command --engine-secret=stz-engine -- python3 /app/uppercase.py` after the Kubernetes flags. The engine Secret provides S3 settings. Plan for concurrent output files in memory-backed scratch. Use a different pool and database when changing engine revisions. A Pod in the same pool with a missing or different revision blocks inventory instead of silently accepting work.
+For a Python filter use `--adapter=command --engine-secret=stz-engine -- python3 /app/uppercase.py` after the Kubernetes flags. The engine Secret provides S3 settings. Plan for concurrent output files in memory-backed scratch.
 
 ## Run an HTTP service
 
@@ -56,6 +64,6 @@ The example needs a default StorageClass and the `scaletozero:dev` image on clus
 
 ## Tests
 
-From the repository root, run `go test ./internal/kuberuntime` for Pod construction, lifecycle mapping and pool boundaries. With `KUBEBUILDER_ASSETS` pointing to local Kubernetes 1.31 envtest binaries, run `go test -count=1 -tags integration ./internal/kuberuntime`. The integration test starts an isolated API server and etcd, checks duplicate creation and deletion, rejects stale writes and verifies that a stale UID cannot delete a replacement. It also checks the wrapped HTTP worker spec and rejects attempts to cancel a Pod that obtained an IP after the last observation. A real controller withdraws a canceled HTTP wake and, in a separate pool, processes an over-capacity queue, verifies that pending Pods hold their slots and checks replacement after a simulated Pod failure and a UID-conditional eviction through the policy API.
+From the repository root, run `go test ./internal/kuberuntime` for Pod construction, lifecycle mapping and pool boundaries. With `KUBEBUILDER_ASSETS` pointing to local Kubernetes 1.31 envtest binaries, run `go test -count=1 -tags integration ./internal/kuberuntime`. The integration test starts an isolated API server and etcd. It covers worker identity, incompatible launches, canceled HTTP wakes, controller restarts, lost create replies and attempts to withdraw a Pod that has since obtained an IP. A separate pool exercises an over-capacity job queue, Pod failure and UID-conditional eviction through the policy API.
 
 Envtest provides no scheduler, kubelet or traffic path. [The kind test](../../tests/kind.sh) checks the S3 worker and drives two HTTP wake cycles against the same Kubernetes Service using an offline Python fixture. [The Docker test](../../tests/oci_container.py) separately exercises the shared wrapper and application image in both command and service modes.

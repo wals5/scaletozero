@@ -58,7 +58,7 @@ func (c *Controller) capacityStatus(view *Snapshot, waiting bool) {
 		if w.status.AdmissionBlocked {
 			view.AdmissionBlocked++
 		}
-		if !w.accepting() {
+		if w.probe != nil || !w.accepting() {
 			continue
 		}
 		if w.fullSize() {

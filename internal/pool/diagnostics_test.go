@@ -202,11 +202,11 @@ func TestBootHandoffPreservesStartupBudget(t *testing.T) {
 	f.tick(15)
 	f.rt.items[0].Maintenance = false
 	f.tick(16)
-	f.tick(60)
+	f.tick(59)
 	if f.ctl.drains != 0 || f.Snapshot().Starting != 1 {
 		t.Fatal("retired a guest before the readiness deadline", f.Snapshot())
 	}
-	f.tick(61)
+	f.tick(60) // Exactly one startup timeout after Create.
 	if f.ctl.drains != 1 || f.ctl.stops != 1 {
 		t.Fatal("handoff granted another startup timeout", f.Snapshot())
 	}
@@ -261,7 +261,7 @@ type cancelAtClaim struct {
 }
 
 func (r *cancelAtClaim) BeginDispatch(runtime.Instance) (func(), bool) {
-	if _, err := r.f.store.Cancel("race"); err != nil {
+	if _, err := r.f.source.store.Cancel("race"); err != nil {
 		r.f.t.Fatal(err)
 	}
 	return func() { r.released = true }, true
@@ -293,16 +293,62 @@ func TestWithdrawUnstartedAfterCancel(t *testing.T) {
 	f := setup(t, 1, 1)
 	a := &pendingAllocation{inventory: f.rt}
 	f.runtime = a
-	f.policy.StartupTimeout = time.Second
+	f.policy.StartupTimeout = 2 * time.Second
 	f.enqueue("cancel")
 	f.tick(0)
 	f.rt.items[0].URL = ""
 	f.tick(1)
-	if _, err := f.store.Cancel("cancel"); err != nil {
+	if _, err := f.source.store.Cancel("cancel"); err != nil {
 		t.Fatal(err)
 	}
 	f.tick(2)
+	f.tick(3) // Observe the withdrawal acknowledgment.
 	if a.canceled != f.rt.items[0].UID || f.Snapshot().Draining != 1 || f.ctl.stops != 0 {
 		t.Fatal(a.canceled, f.Snapshot())
+	}
+}
+
+func TestRecoveredPendingRequiresRuntimeProof(t *testing.T) {
+	f := setup(t, 1, 1)
+	r := &pendingAllocation{inventory: f.rt}
+	f.runtime = r
+	f.rt.items = []runtime.Instance{{ID: "old", UID: "old-uid"}}
+	f.tick(0)
+	f.tick(59)
+	if r.canceled != "" {
+		t.Fatal("withdrew before startup timeout")
+	}
+	f.tick(60)
+	f.tick(60) // Observe the withdrawal acknowledgment.
+	if r.canceled != "old-uid" || f.Snapshot().Draining != 1 || f.Snapshot().Workers != 1 {
+		t.Fatal("pending UID must be withdrawn and counted until gone", r.canceled, f.Snapshot())
+	}
+	f.rt.items = nil
+	f.tick(61)
+	if f.Snapshot().Workers != 0 {
+		t.Fatal(f.Snapshot())
+	}
+}
+
+func TestLostCreateReplyDoesNotPublishZero(t *testing.T) {
+	f := setup(t, 1, 1)
+	f.rt.createErr = context.DeadlineExceeded
+	f.enqueue("waiting")
+	f.tick(0)
+	if _, err := f.source.store.Cancel("waiting"); err != nil {
+		t.Fatal(err)
+	}
+	if v := f.Snapshot(); v.Starting == 0 {
+		t.Fatal("missing ambiguous launch", v)
+	}
+	f.rt.listErr = errors.New("offline")
+	f.tick(1)
+	if v := f.Snapshot(); v.InventoryError == "" || v.Starting == 0 {
+		t.Fatal(v)
+	}
+	f.rt.listErr = nil
+	f.tick(2)
+	if v := f.Snapshot(); v.Starting != 0 || v.Workers != 0 || v.Target != 0 || v.InventoryError != "" {
+		t.Fatal(v)
 	}
 }

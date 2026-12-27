@@ -22,6 +22,7 @@ import (
 	"github.com/wals5/scaletozero/internal/jobs"
 	"github.com/wals5/scaletozero/internal/pool"
 	"github.com/wals5/scaletozero/internal/proxy"
+	"github.com/wals5/scaletozero/internal/runtime"
 	"github.com/wals5/scaletozero/internal/vmapi"
 	"github.com/wals5/scaletozero/internal/workerclient"
 )
@@ -87,6 +88,10 @@ func serve(ctx context.Context, c config, ln net.Listener) (err error) {
 	}
 	if closer, ok := rt.(io.Closer); ok {
 		defer func() { err = errors.Join(err, closer.Close()) }()
+	}
+	// Check retained workers before opening the queue and recovering leases.
+	if err := c.checkInventory(ctx, rt); err != nil {
+		return err
 	}
 	// Leave room for the supervisor to report an engine deadline.
 	workerTimeout := c.workTimeout + 10*time.Second
@@ -164,6 +169,18 @@ func applicationURL(addr string) string {
 	return "http://" + addr
 }
 
+func (c config) checkInventory(ctx context.Context, rt runtime.Runtime) error {
+	if c.runtime != "kubernetes" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := rt.List(ctx); err != nil {
+		return fmt.Errorf("Kubernetes inventory: %w", err)
+	}
+	return nil
+}
+
 func check(c config) error {
 	if err := c.prepare(); err != nil {
 		return err
@@ -172,24 +189,31 @@ func check(c config) error {
 	if err != nil {
 		return err
 	}
-	if c.runtime == "kubernetes" {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, err := rt.List(ctx); err != nil {
-			return fmt.Errorf("Kubernetes inventory: %w", err)
-		}
-	}
+	err = c.checkInventory(context.Background(), rt)
 	if closer, ok := rt.(io.Closer); ok {
-		if err = closer.Close(); err != nil {
-			return err
-		}
+		err = errors.Join(err, closer.Close())
 	}
+	if err != nil {
+		return err
+	}
+	api, err := net.Listen("tcp", c.listen)
+	if err != nil {
+		return fmt.Errorf("management endpoint: %w", err)
+	}
+	defer api.Close()
 	if c.adapter == "service" {
 		app, err := net.Listen("tcp", c.service.listen)
 		if err != nil {
 			return fmt.Errorf("application endpoint: %w", err)
 		}
-		app.Close()
+		defer app.Close()
+		if c.runtime == "local" && c.service.port != 0 {
+			engine, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", c.service.port))
+			if err != nil {
+				return fmt.Errorf("engine endpoint: %w", err)
+			}
+			engine.Close()
+		}
 		fmt.Printf("OK  %s  runtime=%s  adapter=service  endpoint=%s  probe=%s\n", c.name, c.runtime, c.service.listen, c.service.probe)
 		return nil
 	}

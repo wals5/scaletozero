@@ -132,12 +132,9 @@ func TestPodLifecycle(t *testing.T) {
 		{v1.PodSucceeded, "10.0.0.2", "", true, false},
 		{v1.PodFailed, "", "", true, false},
 	} {
-		p := &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: cfg.Namespace, Name: workerID, UID: "uid", Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "scaletozero", "scaletozero.io/pool": cfg.Pool, workerLabel: workerID,
-			}},
-			Status: v1.PodStatus{Phase: tc.phase, PodIP: tc.ip},
-		}
+		p := newRuntime(t, fake.NewSimpleClientset().CoreV1(), cfg).workerPod(workerID)
+		p.Namespace, p.UID = cfg.Namespace, "uid"
+		p.Status = v1.PodStatus{Phase: tc.phase, PodIP: tc.ip}
 		if tc.deleting {
 			now := metav1.Now()
 			p.DeletionTimestamp = &now
@@ -147,6 +144,26 @@ func TestPodLifecycle(t *testing.T) {
 		want := runtime.Instance{ID: workerID, UID: "uid", URL: tc.url, Exited: tc.exited, Deleting: tc.deleting}
 		if err != nil || len(got) != 1 || got[0] != want {
 			t.Errorf("%+v: got %v, %v", tc, got, err)
+		}
+	}
+}
+
+func TestWorkerLaunchFields(t *testing.T) {
+	cfg := testConfig()
+	r := newRuntime(t, fake.NewSimpleClientset().CoreV1(), cfg)
+	for name, mutate := range map[string]func(*v1.Pod){
+		"missing": func(p *v1.Pod) { p.Spec.Containers = nil },
+		"image":   func(p *v1.Pod) { p.Spec.Containers[0].Image = "other:image" },
+		"command": func(p *v1.Pod) { p.Spec.Containers[0].Command = nil },
+		"id":      func(p *v1.Pod) { p.Spec.Containers[0].Args[0] = "--id=other" },
+		"args":    func(p *v1.Pod) { p.Spec.Containers[0].Args = nil },
+		"request": func(p *v1.Pod) { delete(p.Spec.Containers[0].Resources.Requests, v1.ResourceCPU) },
+		"limit":   func(p *v1.Pod) { delete(p.Spec.Containers[0].Resources.Limits, v1.ResourceMemory) },
+	} {
+		p := r.workerPod(workerID)
+		mutate(p)
+		if _, err := r.instance(p); err == nil {
+			t.Errorf("accepted incompatible worker %s", name)
 		}
 	}
 }

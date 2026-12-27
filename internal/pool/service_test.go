@@ -7,6 +7,7 @@ import (
 
 	"github.com/wals5/scaletozero/internal/endpoint"
 	"github.com/wals5/scaletozero/internal/jobs"
+	"github.com/wals5/scaletozero/internal/protocol"
 	"github.com/wals5/scaletozero/internal/runtime"
 )
 
@@ -101,5 +102,55 @@ func TestCanceledBurstDoesNotKeepLaunching(t *testing.T) {
 	f.tick(61)
 	if f.ctl.stops != 1 {
 		t.Fatal("first launch did not retire")
+	}
+}
+
+type blockedProbe struct {
+	*fakeWorkers
+	started chan struct{}
+}
+
+func (p blockedProbe) Status(ctx context.Context, i runtime.Instance) (protocol.Status, error) {
+	if i.ID == "slow" {
+		close(p.started)
+		<-ctx.Done()
+		return protocol.Status{}, ctx.Err()
+	}
+	return p.fakeWorkers.Status(ctx, i)
+}
+
+func TestHealthyServiceWhilePeerProbeBlocked(t *testing.T) {
+	f := setup(t, 2, 1)
+	f.rt.Create(f.ctx, "slow")
+	f.rt.Create(f.ctx, "healthy")
+	m := endpoint.New(2, time.Second)
+	p := blockedProbe{f.ctl, make(chan struct{})}
+	c, err := NewService(m, f.rt, p, f.policy, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(f.ctx)
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-p.started:
+	case <-time.After(time.Second):
+		t.Fatal("missing status probe")
+	}
+	for range 2 {
+		l, err := m.Acquire(ctx)
+		if err != nil {
+			t.Fatal("healthy peer blocked", err, c.Snapshot())
+		}
+		if l.ID != "healthy" {
+			t.Fatal("assigned without a status sample", l.ID)
+		}
+		l.Release()
 	}
 }

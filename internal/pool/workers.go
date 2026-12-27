@@ -4,9 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"log/slog"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/wals5/scaletozero/internal/protocol"
@@ -68,17 +66,20 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot, cloc
 		switch {
 		case w.draining:
 			view.Draining++
+		case !w.fresh && !w.ready():
+			// No new evidence yet. The probe has its own deadline.
 		case w.unavailable(now, c.policy.StartupTimeout):
 			// Retire stalled launches even after the last request disappears.
 			// Unknown activity or a missing supervisor is never proof of idleness.
 			stalled := w.status.Active != nil && (w.status.Phase == protocol.Starting || w.status.Phase == protocol.Failed)
-			if stalled || c.withdrawPending(ctx, w) {
+			if stalled {
 				if view.Queued > 0 || c.policy.WarmWorkers > 0 {
 					c.launch.fail(clock(), fmt.Sprintf("worker %s remained unready for %s", w.instance.ID, c.policy.StartupTimeout))
 				}
 				w.draining = true
 				view.Draining++
 			} else {
+				c.withdrawPending(ctx, w)
 				view.Unavailable++
 			}
 		case w.ready() && w.instance.Standby:
@@ -92,6 +93,9 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot, cloc
 	// Do not disturb their claims or wait for an impossible reserve.
 	reserve := min(c.policy.WarmWorkers, max(0, view.Target-busy))
 	for _, w := range c.workers {
+		if !w.fresh && !w.draining && !w.busy() && view.Queued == 0 {
+			continue // Preserve the prior clock, but never drain on an old sample.
+		}
 		idle := w.ready() && !w.busy() && view.Queued == 0
 		w.idleSince = scaling.IdleSince(w.idleSince, now, idle)
 		if !idle {
@@ -129,6 +133,9 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot, cloc
 		missing := min(view.Target-available, c.policy.MaxWorkers-view.Workers)
 		c.provision(ctx, view, missing, clock)
 	}
+	if c.launching && c.creating != "" {
+		view.Starting++
+	}
 	c.capacityStatus(view, view.Queued > 0 || missingWarm > 0)
 	return view.Queued > 0 || view.Draining > 0 || missingWarm > 0
 }
@@ -138,7 +145,7 @@ func (c *Controller) reconcileCapacity(ctx context.Context, view *Snapshot, cloc
 func (c *Controller) restore(queued, missingWarm int) {
 	var candidates []*worker
 	for _, w := range c.workers {
-		if !w.fullSize() && w.accepting() && c.freeSlots(w) > 0 {
+		if w.fresh && !w.fullSize() && w.accepting() && c.freeSlots(w) > 0 {
 			candidates = append(candidates, w)
 		}
 	}
@@ -169,81 +176,32 @@ func (c *Controller) restore(queued, missingWarm int) {
 	}
 }
 
-func (c *Controller) withdrawPending(ctx context.Context, w *worker) bool {
-	canceler, ok := c.runtime.(runtime.PendingCanceler)
-	if !ok || !w.launchedHere || !w.firstReady.IsZero() || w.status.Phase != "" || w.busy() {
-		return false
-	}
-	if err := canceler.CancelPending(ctx, w.instance); err != nil {
-		slog.Warn("pending allocation not withdrawn", "worker", w.instance.ID, "error", err)
-		return false
-	}
-	w.terminationAck = true
-	return true
-}
-
-type stopResult struct {
-	uid string
-	ack bool
-}
-
-// Fence in the event loop, run slow drain hooks outside it. One pending
-// stop per UID, with bounded concurrency across the pool.
-func (c *Controller) stop(ctx context.Context, w *worker) {
-	if w.stopping || c.retiring >= 16 || w.terminationAck || w.active != 0 || w.instance.Deleting || w.instance.Exited || w.status.Phase == "" || w.status.Phase == protocol.Terminating {
-		return
-	}
-	i := w.instance
-	w.stopping = true
-	c.retiring++
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		var ack bool
-		if err := c.client.Drain(ctx, i); err == nil {
-			if err := c.client.Terminate(ctx, i); err != nil {
-				slog.Warn("termination not confirmed", "worker", i.ID, "error", err)
-			} else {
-				ack = true
-			}
-		}
-		select {
-		case c.stopped <- stopResult{i.UID, ack}:
-		case <-ctx.Done():
-		}
-	}()
-}
-
-func (c *Controller) finishStop(result stopResult) {
-	c.retiring--
-	if w := c.workers[result.uid]; w != nil {
-		w.stopping = false
-		w.terminationAck = result.ack
-	}
-}
-
 // observe reconciles against the runtime's complete inventory. Missing UIDs
 // cancel outstanding requests. Never carry over a previously healthy sample.
-func (c *Controller) observe(ctx context.Context, instances []runtime.Instance, now time.Time) {
+func (c *Controller) observe(ctx context.Context, instances []runtime.Instance, now time.Time, repliesOnly bool) {
 	current := make(map[string]*worker, len(instances))
-	var probes sync.WaitGroup
+	pending := 0
 	for _, instance := range instances {
-		if c.creating == instance.ID {
+		launched := c.creating == instance.ID
+		if launched {
 			c.creating = ""
 		}
 		w := c.workers[instance.UID]
 		if w == nil {
-			w = &worker{}
+			w = &worker{launchedHere: launched}
 			w.ctx, w.cancel = context.WithCancel(ctx)
 		}
 		current[instance.UID] = w
-		w.instance, w.status = instance, protocol.Status{}
+		changed := w.instance != instance
+		if changed {
+			w.resetProbe()
+			w.status = protocol.Status{}
+			w.unreachable = false
+		}
+		w.fresh = true
+		w.instance = instance
 		if instance.Exited && !instance.Deleting {
 			c.unexpectedExit(w, now)
-			// Keep counting this UID until List confirms removal.
-			if err := c.runtime.Delete(ctx, instance); err != nil {
-				slog.Warn("cleanup failed", "worker", instance.ID, "error", err)
-			}
 		}
 		if instance.Exited || instance.Deleting {
 			w.draining = true
@@ -257,27 +215,22 @@ func (c *Controller) observe(ctx context.Context, instances []runtime.Instance, 
 		}
 		// After a positive terminate acknowledgment only the runtime can
 		// confirm exit. The guest may no longer answer management requests.
-		if w.terminationAck || instance.URL == "" || instance.Maintenance {
+		if w.stopping || w.terminationAck || instance.URL == "" || instance.Maintenance {
+			w.resetProbe()
+			w.status = protocol.Status{}
 			w.unreachable = false
 			continue
 		}
-		probes.Add(1)
-		go func() {
-			defer probes.Done()
-			s, err := c.client.Status(ctx, instance)
-			if err != nil {
-				if !w.unreachable {
-					slog.Warn("status unavailable", "worker", instance.ID, "error", err)
-				}
-				w.unreachable = true
-				return
+		w.fresh = false
+		if w.probe == nil {
+			if repliesOnly && !changed {
+				continue
 			}
-			w.unreachable = false
-			w.status = s
-			if s.Phase == protocol.Draining || s.Phase == protocol.Terminating {
-				w.draining = true
-			}
-		}()
+			c.probeStatus(w)
+		}
+		if !w.probe.finished {
+			pending++
+		}
 	}
 	for uid, w := range c.workers {
 		if current[uid] == nil {
@@ -285,16 +238,6 @@ func (c *Controller) observe(ctx context.Context, instances []runtime.Instance, 
 			w.cancel()
 		}
 	}
-	probes.Wait()
-	if c.service != nil {
-		// A disconnected caller releases its lease before a synchronous
-		// query finishes. Use the same occupancy for dispatch and sizing.
-		for uid, w := range current {
-			w.active = c.service.Active(uid)
-			if w.status.Active != nil {
-				w.active = max(w.active, *w.status.Active)
-			}
-		}
-	}
+	c.collectProbes(ctx, current, pending)
 	c.workers = current
 }

@@ -33,7 +33,7 @@ func (b *launchBackoff) fail(now time.Time, message string) {
 // Even a worker that briefly reported ready can be in a startup crash loop.
 // Only the first unexpected exit for a UID contributes to the backoff.
 func (c *Controller) unexpectedExit(w *worker, now time.Time) {
-	if w.draining || (!w.firstReady.IsZero() && now.Sub(w.firstReady) >= 10*time.Second) {
+	if w.draining || w.stopping || (!w.firstReady.IsZero() && now.Sub(w.firstReady) >= 10*time.Second) {
 		return
 	}
 	message := fmt.Sprintf("worker %s exited before becoming ready", w.instance.ID)
@@ -48,51 +48,62 @@ func (c *Controller) unexpectedExit(w *worker, now time.Time) {
 	c.launch.fail(now, message)
 }
 
-// Retries use the same name until either Create or List observes that ID.
+type createResult struct {
+	instance runtime.Instance
+	err      error
+}
+
+// At most one Create runs at a time. Re-evaluate demand before the next
+// launch so a canceled burst cannot fill the pool.
 func (c *Controller) provision(ctx context.Context, view *Snapshot, missing int, clock func() time.Time) {
-	if clock().Before(c.launch.retryAt) {
+	if missing <= 0 || c.launching || clock().Before(c.launch.retryAt) || ctx.Err() != nil {
 		return
 	}
-	for missing > 0 && ctx.Err() == nil {
-		if c.service != nil {
-			// A slow Create can outlive the whole burst. Do not start the
-			// rest of the batch once the waiting clients have gone.
-			view.Queued, _ = c.service.Counts()
-			view.Target = c.policy.Target(view.Queued, view.Running)
-			if view.Target <= view.Workers-view.Draining-view.Unavailable {
-				break
-			}
+	if c.creating == "" {
+		c.creating = "stz-" + protocol.NewID()
+	}
+	id := c.creating
+	c.launching = true
+	if view.Workers == 0 {
+		pending := *view
+		pending.Starting++
+		pending.ZeroBlockedReason = "starting"
+		c.publish(pending, clock())
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		i, err := c.runtime.Create(ctx, id)
+		select {
+		case c.created <- createResult{i, err}:
+		case <-ctx.Done():
 		}
-		if c.creating == "" {
-			c.creating = "stz-" + protocol.NewID()
+	}()
+}
+
+func (c *Controller) finishCreate(ctx context.Context, result createResult, now time.Time) {
+	c.launching = false
+	if c.creating == "" {
+		return // List has already discovered this worker, possibly even its exit.
+	}
+	if result.err != nil {
+		// Retain the name for retries. Only a subsequent successful List
+		// can confirm absence after a lost response.
+		c.launch.fail(now, summary(result.err))
+		view := c.Snapshot()
+		if view.Workers < view.Target {
+			view.BlockedReason = "launch_backoff"
 		}
-		// Do not report a stale zero inventory during slow placement.
-		if view.Workers == 0 {
-			pending := *view
-			pending.Starting++
-			pending.ZeroBlockedReason = "starting"
-			c.publish(pending, clock())
-		}
-		instance, err := c.runtime.Create(ctx, c.creating)
-		if err != nil {
-			if ctx.Err() == nil {
-				// A slow failed Create must not consume its own backoff.
-				c.launch.fail(clock(), summary(err))
-			}
-			break
-		}
-		c.creating = ""
-		// Track even a launch that disappears before the first List.
-		w := &worker{instance: instance, launchedHere: true}
-		w.ctx, w.cancel = context.WithCancel(ctx)
-		c.workers[instance.UID] = w
-		view.Workers++
-		missing--
-		if instance.Exited {
-			c.unexpectedExit(w, clock())
-			w.draining = true
-			view.Draining++
-			break
-		}
+		c.publish(view, now)
+		return
+	}
+	c.creating = ""
+	i := result.instance
+	w := &worker{instance: i, launchedHere: true, fresh: true, unavailableSince: now}
+	w.ctx, w.cancel = context.WithCancel(ctx)
+	c.workers[i.UID] = w
+	if i.Exited {
+		c.unexpectedExit(w, now)
+		w.draining = true
 	}
 }

@@ -10,6 +10,13 @@ import (
 	"github.com/wals5/scaletozero/internal/runtime"
 )
 
+const batchWindow = 5 * time.Millisecond
+
+type inventoryResult struct {
+	items []runtime.Instance
+	err   error
+}
+
 // Run serializes all queue transitions and inventory changes. A new submission
 // or a free slot advances the next check. The first event sets the deadline
 // so a steady stream of submissions cannot postpone dispatch.
@@ -19,30 +26,56 @@ func (c *Controller) Run(ctx context.Context) error {
 	next := time.Now()
 	timer := time.NewTimer(0) // Recover durable work even without a notification.
 	defer timer.Stop()
-	var changes, demand <-chan struct{}
-	if c.service != nil {
-		demand = c.service.Changes()
-		defer c.service.Close()
-	} else {
-		demand = c.store.Submitted()
-	}
+	demand := c.source.changes()
+	defer c.source.close()
+	var changes <-chan struct{}
 	if notifier, ok := c.runtime.(runtime.Notifier); ok {
 		changes = notifier.Changes()
 	}
 	var pendingDelay, failureDelay time.Duration
+	listed := make(chan inventoryResult, 1)
+	var listing, stale, changed, repliesOnly bool
+	var start time.Time
+	read := func(late bool) {
+		start = time.Now()
+		listing, repliesOnly = true, late
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			items, err := c.runtime.List(ctx)
+			listed <- inventoryResult{items, err}
+		}()
+	}
 	for {
-		delay := 5 * time.Millisecond // Batch bursts into one inventory read.
+		delay := batchWindow // Batch bursts into one inventory read.
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-demand:
+		case p := <-c.probed:
+			if w := c.workers[p.uid]; w == nil || w.probe != p {
+				continue
+			}
+			p.finished = true
+			// Revalidate late replies without starting a fresh wave of
+			// probes. Leave the regular poll and its idle deadlines armed.
+			if !listing {
+				read(true)
+			}
+			continue
+		case result := <-c.created:
+			c.finishCreate(ctx, result, time.Now())
+			// A read begun before the reply cannot settle this launch.
+			stale = listing
+			delay = 0
 		case result := <-c.stopped:
-			c.finishStop(result)
+			c.finishStop(result, time.Now())
 			// Leave failed drains on the normal retry timer.
 			if !result.ack {
 				continue
 			}
 		case _, open := <-changes:
+			changed = changed || listing && open
 			if !open {
 				changes = nil
 				continue
@@ -58,21 +91,44 @@ func (c *Controller) Run(ctx context.Context) error {
 				failureDelay = 0
 			}
 		case <-timer.C:
-			start := time.Now()
-			pending, err := c.step(ctx, time.Now)
+			if listing {
+				changed = true
+				continue
+			}
+			read(false)
+			continue
+		case result := <-listed:
+			listing = false
+			if stale {
+				stale, changed = false, false
+				next = time.Now()
+				timer.Reset(0)
+				continue
+			}
+			pending, err := c.applyList(ctx, result.items, result.err, time.Now, repliesOnly)
 			if err != nil {
 				return err
 			}
-			if pending {
+			if pending && !repliesOnly {
 				pendingDelay = backoff(pendingDelay)
-			} else {
+			} else if !pending {
 				pendingDelay = 0
 			}
-			next = c.nextCheck(start, time.Now(), pendingDelay)
+			deadline := c.nextCheck(start, time.Now(), pendingDelay)
+			if !repliesOnly || deadline.Before(next) {
+				next = deadline
+			}
+			if changed {
+				changed = false
+				next = time.Now()
+			}
 			timer.Reset(time.Until(next))
 			continue
 		}
-		if earlier := time.Now().Add(delay); earlier.Before(next) {
+		if listing && repliesOnly {
+			changed = true
+		}
+		if earlier := time.Now().Add(delay); !listing && earlier.Before(next) {
 			next = earlier
 			timer.Reset(delay)
 		}

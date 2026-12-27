@@ -37,19 +37,7 @@ func (c *Controller) dispatch(ctx context.Context, w *worker, counts *jobs.Count
 				break
 			}
 		}
-		if c.service != nil {
-			if !c.service.Assign(instance.UID, instance.ID, instance.URL, finish) {
-				finish()
-				counts.Queued = 0
-				return nil
-			}
-			counts.Queued--
-			counts.Running++
-			w.active++
-			free--
-			continue
-		}
-		t, ok, err := c.store.Claim(instance.ID)
+		ok, err := c.assign(ctx, w, finish)
 		if err != nil || !ok {
 			finish()
 			if err == nil {
@@ -62,16 +50,6 @@ func (c *Controller) dispatch(ctx context.Context, w *worker, counts *jobs.Count
 		counts.Running++
 		w.active++
 		free--
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			result, err := c.client.Work(w.ctx, instance, t)
-			finish()
-			select {
-			case c.done <- completion{uid: instance.UID, task: t, result: result, err: err}:
-			case <-ctx.Done():
-			}
-		}()
 	}
 	return nil
 }
@@ -81,11 +59,11 @@ func (c *Controller) finish(event completion) error {
 		w.active--
 	}
 	if event.err == nil {
-		return c.store.Finish(event.task, &event.result, "", false)
+		return c.source.store.Finish(event.task, &event.result, "", false)
 	}
 	slog.Warn("attempt failed", "job", event.task.ID, "error", event.err)
 	permanent := errors.Is(event.err, protocol.ErrRejected)
-	return c.store.Finish(event.task, nil, failureReason(event.err), !permanent)
+	return c.source.store.Finish(event.task, nil, failureReason(event.err), !permanent)
 }
 
 func failureReason(err error) string {

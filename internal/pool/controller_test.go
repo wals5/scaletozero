@@ -108,7 +108,7 @@ func (f *fixture) at(now time.Time) {
 	for f.retiring > 0 {
 		select {
 		case r := <-f.stopped:
-			f.finishStop(r)
+			f.finishStop(r, now)
 		case <-time.After(time.Second):
 			f.t.Fatal("drain did not complete")
 		}
@@ -116,7 +116,7 @@ func (f *fixture) at(now time.Time) {
 }
 func (f *fixture) enqueue(id string) {
 	f.t.Helper()
-	if _, ok, err := f.store.Submit(id, "inputs/a"); !ok || err != nil {
+	if _, ok, err := f.source.store.Submit(id, "inputs/a"); !ok || err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -133,7 +133,7 @@ func (f *fixture) commit() {
 }
 func (f *fixture) job(id string) jobs.Job {
 	f.t.Helper()
-	j, err := f.store.Get(id)
+	j, err := f.source.store.Get(id)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -269,11 +269,11 @@ func TestAmbiguousCreateAndSlowStartup(t *testing.T) {
 	}
 	f.rt.items[0].URL = ""
 	f.tick(2)
-	f.tick(61)
+	f.tick(60) // 59 seconds after a successful Create.
 	if len(f.rt.items) != 1 {
 		t.Fatal("counted starting worker twice")
 	}
-	f.tick(62)
+	f.tick(61)
 	if s := f.Snapshot(); s.Unavailable != 1 || s.Workers != 2 {
 		t.Fatal(s)
 	}
@@ -353,7 +353,7 @@ func TestRunCommitsAndStops(t *testing.T) {
 	f.enqueue("test")
 	// A recovered queue has durable work but no live submission notice.
 	select {
-	case <-f.store.Submitted():
+	case <-f.source.store.Submitted():
 	default:
 		t.Fatal("missing submission notice")
 	}
@@ -401,10 +401,10 @@ func withStandby(t *testing.T, maxWorkers int, after time.Duration) (*fixture, *
 	r := &elasticInventory{inventory: f.rt}
 	p := f.policy
 	p.StandbyAfter = after
-	if _, err := New(f.store, f.rt, f.ctl, p, f.interval); after > 0 && err == nil {
+	if _, err := New(f.source.store, f.rt, f.ctl, p, f.interval); after > 0 && err == nil {
 		t.Fatal("enabled standby on an unsupported runtime")
 	}
-	c, err := New(f.store, r, f.ctl, p, f.interval)
+	c, err := New(f.source.store, r, f.ctl, p, f.interval)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -629,4 +629,24 @@ func TestMaintenanceAfterListDefersClaim(t *testing.T) {
 	if j := f.job("late"); j.Attempts != 1 || j.State != jobs.Succeeded {
 		t.Fatal(j)
 	}
+}
+
+// Drive one inventory sample and all requested launches at a fixed time.
+// Run uses the same transitions, polling again after each launch.
+func (f *fixture) step(ctx context.Context, clock func() time.Time) (bool, error) {
+	items, err := f.runtime.List(ctx)
+	pending, err := f.applyList(ctx, items, err, clock, false)
+	for err == nil && f.launching {
+		select {
+		case result := <-f.created:
+			f.finishCreate(ctx, result, clock())
+			if result.err != nil {
+				return pending, nil
+			}
+			pending, err = f.schedule(ctx, clock)
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	return pending, err
 }

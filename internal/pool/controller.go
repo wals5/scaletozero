@@ -1,4 +1,4 @@
-// Package pool joins a durable queue, scaling policy and worker runtime.
+// Package pool joins one demand source, scaling policy and worker runtime.
 // A single event loop owns all worker state. HTTP calls for jobs run outside
 // the loop and return a completion fenced by worker UID and attempt ID.
 package pool
@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wals5/scaletozero/internal/endpoint"
 	"github.com/wals5/scaletozero/internal/jobs"
 	"github.com/wals5/scaletozero/internal/protocol"
 	"github.com/wals5/scaletozero/internal/runtime"
@@ -54,6 +53,8 @@ type Snapshot struct {
 
 type worker struct {
 	instance         runtime.Instance
+	probe            *statusProbe
+	fresh            bool // current pass has a new activity observation
 	status           protocol.Status
 	idleSince        time.Time
 	unavailableSince time.Time
@@ -70,31 +71,26 @@ type worker struct {
 }
 
 type Controller struct {
-	store    *jobs.Store
-	service  *endpoint.Manager
-	stopped  chan stopResult
-	retiring int
-	runtime  runtime.Runtime
-	standby  runtime.Standby
-	client   Workers
-	policy   scaling.Policy
-	interval time.Duration
-	workers  map[string]*worker
-	creating string
-	launch   launchBackoff
-	done     chan completion
-	wg       sync.WaitGroup
-	latest   atomic.Pointer[Snapshot]
+	source    demandSource
+	stopped   chan stopResult
+	retiring  int
+	runtime   runtime.Runtime
+	standby   runtime.Standby
+	client    Workers
+	policy    scaling.Policy
+	interval  time.Duration
+	workers   map[string]*worker
+	creating  string
+	launching bool
+	created   chan createResult
+	probed    chan *statusProbe
+	launch    launchBackoff
+	done      chan completion
+	wg        sync.WaitGroup
+	latest    atomic.Pointer[Snapshot]
 }
 
-func New(store *jobs.Store, r runtime.Runtime, client Workers, p scaling.Policy, interval time.Duration) (*Controller, error) {
-	if store == nil {
-		return nil, errors.New("job store required")
-	}
-	return newController(store, nil, r, client, p, interval)
-}
-
-func newController(store *jobs.Store, service *endpoint.Manager, r runtime.Runtime, client Workers, p scaling.Policy, interval time.Duration) (*Controller, error) {
+func newController(source demandSource, r runtime.Runtime, client Workers, p scaling.Policy, interval time.Duration) (*Controller, error) {
 	if p.StartupTimeout == 0 {
 		p.StartupTimeout = time.Minute
 	}
@@ -109,50 +105,29 @@ func newController(store *jobs.Store, service *endpoint.Manager, r runtime.Runti
 		return nil, errors.New("this runtime does not support standby")
 	}
 	return &Controller{
-		store: store, service: service, stopped: make(chan stopResult), runtime: r, standby: standby, client: client, policy: p, interval: interval,
-		workers: make(map[string]*worker), done: make(chan completion),
+		source: source, runtime: r, standby: standby, client: client, policy: p, interval: interval,
+		stopped: make(chan stopResult),
+		workers: make(map[string]*worker), probed: make(chan *statusProbe),
+		created: make(chan createResult), done: make(chan completion),
 	}, nil
-}
-
-// NewService uses ephemeral demand instead of a persistent job store.
-func NewService(m *endpoint.Manager, r runtime.Runtime, client Workers, p scaling.Policy, interval time.Duration) (*Controller, error) {
-	if m == nil {
-		return nil, errors.New("service endpoint required")
-	}
-	return newController(nil, m, r, client, p, interval)
-}
-
-func (c *Controller) demand() (jobs.Counts, error) {
-	if c.service == nil {
-		return c.store.Counts()
-	}
-	q, r := c.service.Counts()
-	return jobs.Counts{Queued: q, Running: r}, nil
 }
 
 func (c *Controller) Snapshot() Snapshot {
 	if s := c.latest.Load(); s != nil {
 		view := *s
-		// A request can arrive between inventory reads, including while a
-		// client is waiting for zero. Never hide fresh demand behind stale zero.
-		if c.service != nil && view.Workers == 0 {
-			view.Counts, _ = c.demand()
-			view.Target = c.policy.Target(view.Queued, view.Running)
-			if view.Queued > 0 && view.ZeroBlockedReason == "" {
-				view.ZeroBlockedReason = "pending"
-			}
-		}
+		c.source.refreshZero(&view, c.policy)
 		return view
 	}
 	return Snapshot{}
 }
 
-// step reports whether unresolved demand or shutdown needs a prompt recheck.
-func (c *Controller) step(ctx context.Context, clock func() time.Time) (bool, error) {
+// applyList is the only entry to a fresh scheduling pass.
+func (c *Controller) applyList(ctx context.Context, instances []runtime.Instance, err error, clock func() time.Time, repliesOnly bool) (bool, error) {
 	now := clock()
-	instances, err := c.runtime.List(ctx)
 	if err != nil {
 		for _, w := range c.workers {
+			w.resetProbe()
+			w.status = protocol.Status{}
 			w.idleSince = time.Time{}
 			w.reclaimRequested = false
 		}
@@ -163,16 +138,21 @@ func (c *Controller) step(ctx context.Context, clock func() time.Time) (bool, er
 		view.IdleDeadline = time.Time{}
 		view.ZeroBlockedReason = "inventory_unavailable"
 		view.AvailableSlots = 0
-		view.Counts, err = c.demand()
+		view.Counts, err = c.source.counts(nil)
 		if err != nil {
 			return false, err
 		}
 		view.Target = c.policy.Target(view.Queued, view.Running)
 		c.publish(view, clock())
-		return view.Queued > 0 || c.policy.WarmWorkers > 0 || len(c.workers) > 0, nil
+		return view.Queued > 0 || c.policy.WarmWorkers > 0 || len(c.workers) > 0 || view.Starting > 0, nil
 	}
-	c.observe(ctx, instances, now)
-	counts, err := c.demand()
+	c.observe(ctx, instances, now, repliesOnly)
+	return c.schedule(ctx, clock)
+}
+
+func (c *Controller) schedule(ctx context.Context, clock func() time.Time) (bool, error) {
+	now := clock()
+	counts, err := c.source.counts(c.workers)
 	if err != nil {
 		return false, err
 	}
@@ -183,19 +163,12 @@ func (c *Controller) step(ctx context.Context, clock func() time.Time) (bool, er
 			if view.Queued == 0 {
 				break
 			}
-			if !w.accepting() || !w.fullSize() || w.busy() != busy {
+			if !w.fresh || !w.accepting() || !w.fullSize() || w.busy() != busy {
 				continue
 			}
 			if err := c.dispatch(ctx, w, &view.Counts); err != nil {
 				return false, err
 			}
-		}
-	}
-	if c.service != nil {
-		view.Queued, _ = c.service.Counts()
-		view.Running = 0
-		for _, w := range c.workers {
-			view.Running += w.active
 		}
 	}
 	view.Target = c.policy.Target(view.Queued, view.Running)

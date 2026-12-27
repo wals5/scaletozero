@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -118,12 +119,7 @@ func workerSpec(cfg Config, resources v1.ResourceList) v1.PodSpec {
 	}
 }
 
-// A worker ID names one allocation for its entire lifetime. Retries can
-// recover an ambiguous Create response but must never adopt a namesake.
-func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, error) {
-	if len(validation.IsDNS1123Label(id)) > 0 {
-		return runtime.Instance{}, errors.New("invalid worker ID")
-	}
+func (r *Runtime) workerPod(id string) *v1.Pod {
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: id, Labels: labels.Merge(r.owner, labels.Set{workerLabel: id})},
 		Spec:       *r.spec.DeepCopy(),
@@ -133,7 +129,16 @@ func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, erro
 	}
 	c := &pod.Spec.Containers[0]
 	c.Args = append([]string{"--id=" + id}, c.Args...)
-	current, err := r.pods.Create(ctx, pod, metav1.CreateOptions{})
+	return pod
+}
+
+// A worker ID names one allocation for its entire lifetime. Retries can
+// recover an ambiguous Create response but must never adopt a namesake.
+func (r *Runtime) Create(ctx context.Context, id string) (runtime.Instance, error) {
+	if len(validation.IsDNS1123Label(id)) > 0 {
+		return runtime.Instance{}, errors.New("invalid worker ID")
+	}
+	current, err := r.pods.Create(ctx, r.workerPod(id), metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		current, err = r.pods.Get(ctx, id, metav1.GetOptions{})
 	}
@@ -166,6 +171,9 @@ func (r *Runtime) instance(p *v1.Pod) (runtime.Instance, error) {
 	if r.revision != "" && p.Labels[revisionLabel] != r.revision {
 		return runtime.Instance{}, fmt.Errorf("pod %q belongs to a different engine revision. Drain the previous pool or select another --pool", p.Name)
 	}
+	if field := r.launchMismatch(p); field != "" {
+		return runtime.Instance{}, fmt.Errorf("pod %q has incompatible worker launch configuration (%s). Restore the previous settings and drain the pool or select another --pool", p.Name, field)
+	}
 	instance := runtime.Instance{
 		ID: p.Name, UID: string(p.UID), Deleting: p.DeletionTimestamp != nil,
 		Exited: p.Status.Phase == v1.PodSucceeded || p.Status.Phase == v1.PodFailed,
@@ -175,6 +183,39 @@ func (r *Runtime) instance(p *v1.Pod) (runtime.Instance, error) {
 		instance.URL = "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(Port))
 	}
 	return instance, nil
+}
+
+// Worker settings can change between launches of the same engine revision.
+// Compare the actual launch fields, ignoring API server defaults.
+func (r *Runtime) launchMismatch(p *v1.Pod) string {
+	want := &r.spec.Containers[0]
+	for i := range p.Spec.Containers {
+		got := &p.Spec.Containers[i]
+		if got.Name != want.Name {
+			continue
+		}
+		if got.Image != want.Image || !slices.Equal(got.Command, want.Command) {
+			return "worker image or command"
+		}
+		if len(got.Args) != len(want.Args)+1 || got.Args[0] != "--id="+p.Name {
+			return "worker arguments"
+		}
+		for j, arg := range want.Args {
+			if got.Args[j+1] != arg {
+				if name, _, _ := strings.Cut(arg, "="); name == "--slots" || name == "--work-timeout" {
+					return name
+				}
+				return "worker arguments"
+			}
+		}
+		for _, name := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+			if !got.Resources.Requests[name].Equal(want.Resources.Requests[name]) || !got.Resources.Limits[name].Equal(want.Resources.Limits[name]) {
+				return string(name) + " requests or limits"
+			}
+		}
+		return ""
+	}
+	return "missing worker container"
 }
 
 func (r *Runtime) Delete(ctx context.Context, instance runtime.Instance) error {

@@ -98,9 +98,9 @@ func TestCancelPendingRequiresUnstartedWorker(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testConfig()
-			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: workerID, Namespace: cfg.Namespace, UID: "uid", ResourceVersion: "4", Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "scaletozero", "scaletozero.io/pool": cfg.Pool, workerLabel: workerID,
-			}}, Status: tt.state}
+			pod := newRuntime(t, fake.NewSimpleClientset().CoreV1(), cfg).workerPod(workerID)
+			pod.Namespace, pod.UID, pod.ResourceVersion = cfg.Namespace, "uid", "4"
+			pod.Status = tt.state
 			rt := newRuntime(t, fake.NewSimpleClientset(pod).CoreV1(), cfg)
 			err := rt.CancelPending(t.Context(), runtime.Instance{ID: workerID, UID: "uid"})
 			if (err == nil) != tt.allowed {

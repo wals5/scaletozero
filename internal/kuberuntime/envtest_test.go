@@ -71,8 +71,78 @@ func TestKubernetesAPI(t *testing.T) {
 		}
 	})
 	t.Run("HTTPServiceWorker", func(t *testing.T) { checkServiceWorker(t, core) })
+	t.Run("LaunchConfiguration", func(t *testing.T) {
+		prior := serviceConfig()
+		prior.Pool = "launch-config"
+		prior.Args = append([]string{"--slots=1", "--work-timeout=30m0s"}, prior.Args...)
+		id := workerID + "-launch"
+		for field, change := range map[string]func(*Config){
+			"--slots":        func(c *Config) { c.Args[0] = "--slots=2" },
+			"--work-timeout": func(c *Config) { c.Args[1] = "--work-timeout=2m0s" },
+			"cpu":            func(c *Config) { c.CPU = "500m" },
+			"memory":         func(c *Config) { c.Memory = "512Mi" },
+		} {
+			t.Run(field, func(t *testing.T) {
+				next := prior
+				next.Args = slices.Clone(prior.Args)
+				change(&next)
+				checkMismatch(t, ctx, core, prior, next, id, "launch configuration ("+field)
+			})
+		}
+		// Equivalent resource quantities survive Kubernetes normalization.
+		prior.CPU, prior.Memory = "0.25", "268435456"
+		rt := newRuntime(t, core, prior)
+		got, err := rt.List(ctx)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("same configuration refused: %v %v", got, err)
+		}
+		if err := rt.Delete(ctx, got[0]); err != nil {
+			t.Fatal(err)
+		}
+		prior.Args[0] = "--slots=2"
+		if got, err := newRuntime(t, core, prior).List(ctx); err != nil || len(got) != 0 {
+			t.Fatalf("new settings refused after drain: %v %v", got, err)
+		}
+	})
 	t.Run("CanceledHTTPWake", func(t *testing.T) {
-		checkCanceledWake(t, newRuntime(t, core, serviceConfig()))
+		rt := newRuntime(t, core, serviceConfig())
+		c, m := pendingController(t, rt)
+		disconnect := requestWorker(t, m)
+		awaitPool(t, c, func(s pool.Snapshot) bool { return s.Queued == 1 && s.Workers == 1 })
+		disconnect()
+		awaitRemoval(t, c, rt)
+	})
+	t.Run("PendingAfterRestart", func(t *testing.T) {
+		cfg := serviceConfig()
+		cfg.Pool = "restart"
+		if _, err := newRuntime(t, core, cfg).Create(t.Context(), "stz-before-restart"); err != nil {
+			t.Fatal(err)
+		}
+		rt := newRuntime(t, core, cfg)
+		c, _ := pendingController(t, rt)
+		awaitPool(t, c, func(s pool.Snapshot) bool { return s.Workers == 1 && s.Queued == 0 })
+		awaitRemoval(t, c, rt)
+	})
+	t.Run("LostCreateReply", func(t *testing.T) {
+		cfg := serviceConfig()
+		cfg.Pool = "lost-reply"
+		rt := &lostCreateReply{newRuntime(t, core, cfg), make(chan struct{}, 1), make(chan struct{})}
+		c, m := pendingController(t, rt)
+		disconnect := requestWorker(t, m)
+		select {
+		case <-rt.discovered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing inventory after lost reply: %+v", c.Snapshot())
+		}
+		// The API server sees the Pod but the controller has not received
+		// that List yet. Losing the last waiter cannot prove zero workers.
+		disconnect()
+		if s := c.Snapshot(); s.Starting == 0 || s.LastLaunchError == "" || s.Queued != 0 {
+			t.Fatalf("lost pending launch before inventory confirmation: %+v", s)
+		}
+		close(rt.resume)
+		awaitPool(t, c, func(s pool.Snapshot) bool { return s.Workers == 1 })
+		awaitRemoval(t, c, rt.Runtime)
 	})
 	t.Run("PendingAndFailedWorkers", func(t *testing.T) {
 		cfg.Pool = "pending"
@@ -214,11 +284,40 @@ func checkReconciliation(t *testing.T, r *Runtime) {
 	}
 }
 
-// A canceled request can leave an unschedulable allocation behind. The
-// controller must remove that pending Pod and observe its disappearance.
-func checkCanceledWake(t *testing.T, r *Runtime) {
+// Only the reply is lost. Pause the next nonempty inventory after the API
+// read so the test can cancel demand without racing reconciliation.
+type lostCreateReply struct {
+	*Runtime
+	discovered, resume chan struct{}
+}
+
+func (r *lostCreateReply) Create(ctx context.Context, id string) (runtime.Instance, error) {
+	if _, err := r.Runtime.Create(ctx, id); err != nil {
+		return runtime.Instance{}, err
+	}
+	return runtime.Instance{}, context.DeadlineExceeded
+}
+
+func (r *lostCreateReply) List(ctx context.Context) ([]runtime.Instance, error) {
+	list, err := r.Runtime.List(ctx)
+	if len(list) > 0 {
+		select {
+		case r.discovered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return list, err
+}
+
+func pendingController(t *testing.T, r runtime.Runtime) (*pool.Controller, *endpoint.Manager) {
+	t.Helper()
 	m := endpoint.New(1, 10*time.Second)
-	p := scaling.Policy{MaxWorkers: 1, Slots: 1, IdleTimeout: time.Second, StartupTimeout: time.Second}
+	p := scaling.Policy{MaxWorkers: 1, Slots: 1, IdleTimeout: time.Second, StartupTimeout: 500 * time.Millisecond}
 	c, err := pool.NewService(m, r, workerclient.New("test", time.Second), p, 100*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
@@ -226,33 +325,46 @@ func checkCanceledWake(t *testing.T, r *Runtime) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	done := make(chan error, 1)
 	go func() { done <- c.Run(ctx) }()
-	defer func() {
+	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
-	}()
-	req, disconnect := context.WithCancel(ctx)
-	defer disconnect()
+	})
+	return c, m
+}
+
+func requestWorker(t *testing.T, m *endpoint.Manager) func() {
+	t.Helper()
+	req, disconnect := context.WithCancel(t.Context())
+	t.Cleanup(disconnect)
 	result := make(chan error, 1)
 	go func() { _, err := m.Acquire(req); result <- err }()
-	pending := false
-	for ctx.Err() == nil {
-		s := c.Snapshot()
-		if !pending && s.Queued == 1 && s.Workers == 1 {
-			pending = true
-			disconnect()
-			if err := <-result; err != context.Canceled {
-				t.Fatal("disconnect", err)
-			}
+	return func() {
+		t.Helper()
+		disconnect()
+		if err := <-result; err != context.Canceled {
+			t.Fatal("disconnect", err)
 		}
-		if pending && s.Queued == 0 && s.Workers == 0 {
-			if live, err := r.List(ctx); err != nil || len(live) != 0 {
-				t.Fatal("leaked pending pod", live, err)
-			}
+	}
+}
+
+func awaitPool(t *testing.T, c *pool.Controller, ready func(pool.Snapshot) bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if ready(c.Snapshot()) {
 			return
 		}
-		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatalf("pending cancellation did not converge: %+v", c.Snapshot())
+}
+
+func awaitRemoval(t *testing.T, c *pool.Controller, r *Runtime) {
+	t.Helper()
+	awaitPool(t, c, func(s pool.Snapshot) bool {
+		return s.InventoryError == "" && s.Workers == 0 && s.Starting == 0 && s.Target == 0 && s.Queued == 0 && s.Running == 0
+	})
+	if live, err := r.List(t.Context()); err != nil || len(live) != 0 {
+		t.Fatal("leaked pending pod", live, err)
+	}
 }
