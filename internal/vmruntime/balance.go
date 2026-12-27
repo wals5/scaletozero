@@ -40,6 +40,13 @@ type move struct {
 	id, uid, from, to string
 }
 
+// Automatic moves pause the pressure sampler. Only consider actively
+// managed guests after it has verified the full RAM budget.
+func (m *machine) canAutoMove() bool {
+	return m.requests > 0 && !m.standby && !m.manualLowRAM && (m.auto == nil ||
+		m.auto.stats.State == "watching" && m.auto.stats.MemoryMiB == m.spec.MemoryMiB)
+}
+
 // Leave idle workers to their normal drain deadlines. Do not probe nodes at
 // zero. A lost report is never evidence of either pressure or spare capacity.
 func (r *Runtime) planMove(ctx context.Context) move {
@@ -47,7 +54,7 @@ func (r *Runtime) planMove(ctx context.Context) move {
 	candidates := make(map[string]move)
 	for _, m := range r.vms {
 		i := m.current()
-		if m.requests == 0 || i.Maintenance || i.Exited || i.Retire || i.Standby {
+		if !m.canAutoMove() || i.Maintenance || i.Exited || i.Retire || i.Standby {
 			continue
 		}
 		if old, ok := candidates[m.host]; !ok || old.id > i.ID {

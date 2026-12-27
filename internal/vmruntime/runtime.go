@@ -74,6 +74,7 @@ type machine struct {
 	operation       string
 	standby         bool
 	reduced         bool
+	manualLowRAM    bool // placement only, a manual reduction need not block dispatch
 	auto            *autoControl
 	retryAt         time.Time
 	restoreFailures int
@@ -123,6 +124,9 @@ func New(cfg Config) (*Runtime, error) {
 			return nil, err
 		}
 		cfg.Pressure = &policy
+	}
+	if len(cfg.Ports) > 0 && (cfg.SnapshotDir != "" || cfg.Pressure != nil || cfg.IdleSize != (Size{})) {
+		return nil, errors.New("--vm-ports bypasses activity tracking and cannot be used with snapshots, automatic resizing or standby")
 	}
 	seen := map[int]bool{network.Control: true, network.Resources: true}
 	for _, port := range cfg.Ports {
@@ -181,22 +185,22 @@ func (r *Runtime) Create(parent context.Context, id string) (runtime.Instance, e
 	r.mu.Lock()
 	startup := r.template.plan(&spec)
 	r.mu.Unlock()
-	host, vm, err := cfg.place(ctx, spec, gw)
-	if err != nil {
-		if startup == buildTemplate || startup == restoreTemplate {
-			r.mu.Lock()
-			// A rejected or timed-out template launch can still succeed
-			// with a cold boot. Only a caller cancellation is inconclusive.
-			if parent.Err() == nil && !errors.Is(err, node.ErrCapacity) {
-				r.template.disabled = true
-				r.template.failure = err.Error()
-				slog.Warn("template placement failed, switching to cold boot", "startup", startup, "error", err)
-			} else if startup == buildTemplate {
-				r.template.id = ""
-			}
-			r.template.release()
-			r.mu.Unlock()
+	host, vm, err := cfg.place(ctx, &spec, gw)
+	if (startup == buildTemplate || startup == restoreTemplate) && (err != nil || !spec.Guest.Template) {
+		r.mu.Lock()
+		// An individual host's cold fallback does not invalidate the image.
+		if errors.Is(err, errTemplateRejected) {
+			r.template.disabled = true
+			r.template.failure = err.Error()
+			slog.Warn("template placement failed, switching to cold boot", "startup", startup, "error", err)
+		} else if startup == buildTemplate {
+			r.template.id = ""
 		}
+		r.template.release()
+		r.mu.Unlock()
+		startup = coldFallback
+	}
+	if err != nil {
 		gw.Close()
 		return runtime.Instance{}, err
 	}
@@ -213,32 +217,50 @@ func (r *Runtime) Create(parent context.Context, id string) (runtime.Instance, e
 	return m.current(), nil
 }
 
+var errTemplateRejected = errors.New("all boot hosts rejected the template specification")
+
 // place tries only explicitly allowed boot hosts. Reserve part of the
 // creation deadline for each remaining node so one stalled launch cannot
 // consume the whole budget. A successful NIC commit ends placement.
-func (cfg Config) place(ctx context.Context, spec node.Spec, gw *network.Gateway) (string, node.Machine, error) {
+func (cfg Config) place(ctx context.Context, spec *node.Spec, gw *network.Gateway) (string, node.Machine, error) {
 	hosts, err := cfg.candidates(ctx)
 	if err != nil {
 		return "", nil, err
 	}
 	deadline, _ := ctx.Deadline()
 	var failures error
+	// Capacity filtering, one unavailable host, or a transport error leaves
+	// at least one possible home for the template on the next attempt.
+	rejected := spec.Guest.Template && len(hosts) == 1+len(cfg.Fallbacks)
 	for index, name := range hosts {
 		if err := ctx.Err(); err != nil {
 			return "", nil, errors.Join(failures, err)
 		}
 		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(hosts)-index))
-		vm, port, err := launch(attempt, cfg.Hosts[name], spec, gw)
+		candidate := *spec
+		vm, port, err := launch(attempt, cfg.Hosts[name], candidate, gw)
+		// A mixed pool may have only one reachable host. Try that host
+		// cold within its budget, leaving other nodes' template intact.
+		if len(cfg.Fallbacks) > 0 && candidate.Guest.Template && errors.Is(err, node.ErrInvalidSpec) && attempt.Err() == nil {
+			candidate.Guest.Template, candidate.Incoming = false, false
+			candidate.Guest.ID = candidate.ID
+			vm, port, err = launch(attempt, cfg.Hosts[name], candidate, gw)
+		}
 		cancel()
 		if err == nil {
 			if err = port.Commit(); err == nil {
+				*spec = candidate
 				return name, vm, nil
 			}
 			port.Abort()
 			err = errors.Join(err, vm.Close())
 		}
+		rejected = rejected && errors.Is(err, node.ErrInvalidSpec)
 		failures = errors.Join(failures, fmt.Errorf("VM host %s: %w", name, err))
 		slog.Warn("VM placement failed", "worker", spec.ID, "host", name, "error", err)
+	}
+	if rejected {
+		failures = errors.Join(errTemplateRejected, failures)
 	}
 	return "", nil, failures
 }

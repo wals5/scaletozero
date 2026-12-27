@@ -50,7 +50,7 @@ func (v *vmFlags) bind(f *flag.FlagSet, dir string) {
 	f.StringVar(&v.snapshotDir, "vm-snapshot-dir", "", "existing directory for a reusable worker snapshot (off by default)")
 	f.StringVar(&v.hosts, "vm-hosts", "", "remote VM host registry JSON (default: local QEMU)")
 	f.StringVar(&v.env, "vm-env", "", "comma-separated names of engine environment variables to forward")
-	f.StringVar(&v.ports, "vm-ports", "", "extra guest TCP ports to expose on controller loopback")
+	f.StringVar(&v.ports, "vm-ports", "", "debug-only guest TCP forwards (bypass activity tracking, incompatible with snapshot, auto-resize or standby)")
 }
 
 // A tuning flag must never silently select a disabled controller.

@@ -177,15 +177,16 @@ func (r *Runtime) resize(ctx context.Context, m *machine, target Size, idleOnly 
 		var after Resources
 		after, err = resources(ctx, m, c)
 		if err == nil && after.Size == target {
+			r.mu.Lock()
+			m.manualLowRAM = m.auto == nil && after.MemoryMiB < m.spec.MemoryMiB
 			if r.config.IdleSize != (Size{}) || m.auto != nil {
-				r.mu.Lock()
 				small := after.Size != (Size{m.spec.CPUs, m.spec.MemoryMiB})
 				m.standby = small && (m.auto == nil || *status.Active == 0)
 				m.reduced = small && !m.standby
 				m.retryAt = time.Time{}
 				m.restoreFailures = 0
-				r.mu.Unlock()
 			}
+			r.mu.Unlock()
 			return after, nil
 		}
 		if err == nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/wals5/scaletozero/internal/runtime"
 	"github.com/wals5/scaletozero/internal/scaling/pressure"
@@ -118,5 +119,25 @@ func TestReadWaitHonorsCancellation(t *testing.T) {
 	defer r.mu.Unlock()
 	if err := r.waitReadLocked(t.Context(), m); err != nil || m.operation != "" {
 		t.Fatal(err)
+	}
+}
+
+func TestManualMigrationVerifiesActiveMemoryReserve(t *testing.T) {
+	p := pressure.Policy{Min: pressure.Size{CPUs: 1, MemoryMiB: 384}, Max: pressure.Size{CPUs: 2, MemoryMiB: 512}}
+	for _, tc := range []struct {
+		memory, available, free int64
+		want                    bool
+	}{
+		{512, 70, 32, true}, // CPU only
+		{448, 180, 96, true},
+		{448, 179, 96, false},
+		{448, 180, 95, false},
+		{320, 200, 120, false},
+		{0, 0, 0, false},
+	} {
+		s := pressure.Sample{Size: pressure.Size{CPUs: 1, MemoryMiB: tc.memory}, At: time.Now(), Active: 1, Admissions: 1, TotalTicks: 10, FreeMiB: tc.free, AvailableMiB: tc.available}
+		if canMoveReduced(p, s) != tc.want {
+			t.Fatal(tc)
+		}
 	}
 }

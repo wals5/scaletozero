@@ -156,6 +156,12 @@ func TestRemoteChannels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := host.(*remote).open(ctx, "/launch", map[string]bool{"unsupported": true}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatal("unknown launch specification", err)
+	}
+	if _, err := host.Launch(ctx, Spec{UID: "reject"}); err == nil || errors.Is(err, ErrInvalidSpec) {
+		t.Fatal("ordinary launch error reported as an invalid specification", err)
+	}
 	vm, err := host.Launch(ctx, Spec{UID: "uid"})
 	if err != nil {
 		t.Fatal(err)

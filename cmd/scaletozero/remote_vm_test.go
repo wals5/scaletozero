@@ -64,7 +64,7 @@ func TestVMControllerMigration(t *testing.T) {
 	}
 	defer unavailable.Close()
 	updateRegistry(t, registry, func(f *hostRegistry) { f.Nodes["down"] = "https://" + unavailable.Addr().String() })
-	api := startVMController(t, 1, "--vm-hosts="+registry, "--max-workers=1", "--slots=2")
+	api := startVMController(t, 1, "--vm-ports=8080", "--vm-hosts="+registry, "--max-workers=1", "--slots=2")
 	vm, first := api.holdFirstJob()
 	base := "vms/" + vm.ID
 	move := func(target string) string { return fmt.Sprintf(`{"uid":%q,"target":%q}`, vm.UID, target) }
@@ -122,7 +122,8 @@ func TestVMControllerMigration(t *testing.T) {
 	if got := api.waitResult("held", 1); got.Attempt != first.Attempt || got.Worker != first.Worker || api.reads.Load() != 3 {
 		t.Fatalf("request replayed: %+v, GETs %d", got, api.reads.Load())
 	}
-	api.waitZero(vm)
+	api.waitZero()
+	checkForwardClosed(t, vm)
 }
 
 // An unplanned loss must use a new attempt and release the entire old
@@ -130,7 +131,7 @@ func TestVMControllerMigration(t *testing.T) {
 func TestVMControllerNodeLoss(t *testing.T) {
 	cluster := vmnodes.Pair(t)
 	updateRegistry(t, cluster.RegistryPath, func(f *hostRegistry) { f.Fallbacks = []string{"b"} })
-	api := startVMController(t, 1, "--vm-hosts="+cluster.RegistryPath, "--max-workers=1")
+	api := startVMController(t, 1, "--vm-ports=8080", "--vm-hosts="+cluster.RegistryPath, "--max-workers=1")
 	old, claim := api.holdFirstJob()
 	cluster.Nodes["a"].Stop()
 	got := api.waitResult("held", 2)
@@ -140,7 +141,8 @@ func TestVMControllerNodeLoss(t *testing.T) {
 	}
 	checkForwardClosed(t, old)
 	api.request("vms/"+old.ID+"/migrate", fmt.Sprintf(`{"uid":%q,"target":"b"}`, old.UID), 404, nil)
-	api.waitZero(vm)
+	api.waitZero()
+	checkForwardClosed(t, vm)
 }
 
 func (a *vmController) assertSize(vm vmruntime.Info, want vmruntime.Size) {
@@ -212,7 +214,7 @@ func TestVMStandbyMigrationAndRestore(t *testing.T) {
 	if j := api.waitResult("again", 1); j.Worker != vm.ID {
 		t.Fatal(j)
 	}
-	api.waitZero(vm)
+	api.waitZero()
 }
 
 // Remove only the monitor path of the disposable guest. The worker is healthy
@@ -242,12 +244,14 @@ func TestVMStandbyRestoreFailure(t *testing.T) {
 	if now.UID == old.UID || now.ID == old.ID || now.Standby {
 		t.Fatal("admission on undersized worker", now)
 	}
-	checkForwardClosed(t, old)
+	if _, err := os.Stat(paths[0] + ".unavailable"); !os.IsNotExist(err) {
+		t.Fatal("retired worker kept its monitor socket", err)
+	}
 	api.release()
 	if got := api.waitResult("replacement", 1); got.Worker != now.ID {
 		t.Fatal(got)
 	}
-	api.waitZero(now)
+	api.waitZero()
 }
 
 func TestRemotePreflight(t *testing.T) {

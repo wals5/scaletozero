@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/wals5/scaletozero/internal/scaling/pressure"
 	"github.com/wals5/scaletozero/internal/vm/node"
 )
 
@@ -21,6 +23,28 @@ func TestResizeLimits(t *testing.T) {
 	} {
 		if got := checkSize(tc.target, now.Size, now); !errors.Is(got, tc.err) {
 			t.Fatal(tc, got)
+		}
+	}
+}
+
+func TestDebugPortsRequireUnmanagedJobTraffic(t *testing.T) {
+	cfg := Config{Hosts: map[string]node.Host{"local": node.Local{}}, Initial: "local", QEMU: "/bin/false", Token: "test", Args: []string{"--", "/engine"}, CPUs: 2, MemoryMiB: 512, Ports: []int{8080}}
+	r, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	for _, set := range []func(*Config){
+		func(c *Config) { c.SnapshotDir = t.TempDir() },
+		func(c *Config) { c.IdleSize = Size{1, 384} },
+		func(c *Config) {
+			c.Pressure = &pressure.Policy{Min: pressure.Size{CPUs: 1, MemoryMiB: 256}, Interval: time.Second, DownAfter: 5 * time.Second, Cooldown: 3 * time.Second}
+		},
+	} {
+		bad := cfg
+		set(&bad)
+		if _, err := New(bad); err == nil || !strings.Contains(err.Error(), "--vm-ports") {
+			t.Errorf("unexpected port validation: %v", err)
 		}
 	}
 }
@@ -102,12 +126,12 @@ func TestPlacementOrderAndBudget(t *testing.T) {
 	cfg.Fallbacks = []string{"c", "b"}
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	_, _, err := cfg.place(ctx, node.Spec{ID: "worker"}, nil)
+	_, _, err := cfg.place(ctx, &node.Spec{ID: "worker"}, nil)
 	if calls != "acb" || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(calls, err)
 	}
 	cancel()
-	if _, _, err := cfg.place(ctx, node.Spec{}, nil); !errors.Is(err, context.Canceled) || calls != "acb" {
+	if _, _, err := cfg.place(ctx, &node.Spec{}, nil); !errors.Is(err, context.Canceled) || calls != "acb" {
 		t.Fatal(calls, err)
 	}
 }

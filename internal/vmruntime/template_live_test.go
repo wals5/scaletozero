@@ -37,7 +37,12 @@ func TestSnapshotLinkLossAndColdFallback(t *testing.T) {
 	defer cancel()
 	host := pair.Hosts["a"]
 	blocked := make(chan net.Conn, 1)
+	outage := true
 	pair.Hosts["a"] = launchFunc(func(ctx context.Context, s node.Spec) (node.Machine, error) {
+		if s.Incoming && outage {
+			outage = false
+			return nil, context.DeadlineExceeded
+		}
 		m, err := host.Launch(ctx, s)
 		if err == nil && s.Incoming {
 			return &stalledRestore{m, blocked}, nil
@@ -82,6 +87,10 @@ func TestSnapshotLinkLossAndColdFallback(t *testing.T) {
 	}
 	if err := r.Delete(ctx, seed); err != nil {
 		t.Fatal(err)
+	}
+	image := r.TemplateStatus()
+	if _, err := r.Create(ctx, "stalled"); !errors.Is(err, context.DeadlineExceeded) || r.TemplateStatus() != image || image.State != "ready" || image.Bytes == 0 || len(r.Inventory()) != 0 {
+		t.Fatal("transient placement failure invalidated a healthy snapshot", err, r.TemplateStatus())
 	}
 	broken, err := r.Create(ctx, "stalled")
 	if err != nil {
@@ -142,7 +151,7 @@ func TestSnapshotPlacementRejection(t *testing.T) {
 		qemu = "qemu-system-x86_64"
 	}
 	calls := 0
-	refused := errors.New("unsupported launch")
+	refused := node.ErrInvalidSpec
 	host := launchFunc(func(_ context.Context, s node.Spec) (node.Machine, error) {
 		calls++
 		if s.Guest.Template != (calls == 1) || s.Incoming || calls == 2 && s.Guest.ID != s.ID {
@@ -165,8 +174,7 @@ func TestSnapshotPlacementRejection(t *testing.T) {
 	}
 }
 
-// An interrupted caller may retry the same capture. If the node itself
-// stalls past the launch deadline, the retry must instead use a cold boot.
+// Cancellation or a host timeout before touching the image permits a retry.
 func TestSnapshotPlacementDeadline(t *testing.T) {
 	qemu := os.Getenv("STZ_TEST_QEMU")
 	if qemu == "" {
@@ -182,9 +190,10 @@ func TestSnapshotPlacementDeadline(t *testing.T) {
 		}
 		if calls == 1 {
 			cancel()
+			<-ctx.Done()
+			return nil, ctx.Err()
 		}
-		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, context.DeadlineExceeded
 	})
 	r, err := New(Config{SnapshotDir: t.TempDir(), Hosts: map[string]node.Host{"a": host}, Initial: "a", QEMU: qemu, CPUs: 2, MemoryMiB: 512, Token: protocol.NewID(), Args: []string{"--", "/engine"}})
 	if err != nil {
@@ -194,7 +203,7 @@ func TestSnapshotPlacementDeadline(t *testing.T) {
 	if _, err := r.Create(caller, "one"); !errors.Is(err, context.Canceled) || r.template.disabled || r.template.users != 0 || r.template.id != "" {
 		t.Fatal("caller cancellation prevented retry", err)
 	}
-	if _, err := r.Create(t.Context(), "one"); !errors.Is(err, context.DeadlineExceeded) || !r.template.disabled || r.template.image != nil || calls != 2 {
-		t.Fatal("template launch timeout did not trigger cold fallback", err, calls)
+	if _, err := r.Create(t.Context(), "one"); !errors.Is(err, context.DeadlineExceeded) || r.template.disabled || r.template.image == nil || calls != 2 || r.template.id != "" || r.template.users != 0 {
+		t.Fatal("template launch timeout prevented capture retry", err, calls)
 	}
 }

@@ -112,7 +112,7 @@ func (api *vmController) start(engine, env string, flags ...string) {
 	args := []string{"--interval=100ms", "--idle-timeout=1500ms", "--runtime=vm",
 		"--vm-qemu=" + qemu, "--vm-env=" + env}
 	if !slices.Contains(flags, "--adapter=service") {
-		args = append(args, "--db="+filepath.Join(t.TempDir(), "jobs.db"), "--vm-ports=8080")
+		args = append(args, "--db="+filepath.Join(t.TempDir(), "jobs.db"))
 	}
 	remote := false
 	for _, f := range flags {
@@ -227,12 +227,11 @@ func (a *vmController) pollResult(id string, attempts int, interval time.Duratio
 	}
 }
 
-func (a *vmController) waitZero(vm vmruntime.Info) {
+func (a *vmController) waitZero() {
 	a.t.Helper()
 	for len(a.list()) > 0 {
 		time.Sleep(100 * time.Millisecond)
 	}
-	checkForwardClosed(a.t, vm)
 }
 
 func checkForwardClosed(t *testing.T, vm vmruntime.Info) {
@@ -248,7 +247,7 @@ func checkForwardClosed(t *testing.T, vm vmruntime.Info) {
 }
 
 func TestVMControllerWake(t *testing.T) {
-	api := startVMController(t, 0)
+	api := startVMController(t, 0, "--vm-ports=8080")
 	if len(api.list()) != 0 {
 		t.Fatal("unexpected pre-warmed workers")
 	}
@@ -271,7 +270,8 @@ func TestVMControllerWake(t *testing.T) {
 			}
 			api.request(base+"/migrate", `{"uid":"stale","target":"local"}`, 409, nil)
 		}
-		api.waitZero(vm)
+		api.waitZero()
+		checkForwardClosed(t, vm)
 	}
 	if api.reads.Load() != 2 {
 		t.Fatal(api.reads.Load())

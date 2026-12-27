@@ -208,7 +208,7 @@ func TestActivePressure(t *testing.T) {
 	s.finish(api, next)
 	api.waitStandby()
 	api.assertSize(vm, vmruntime.Size{CPUs: 1, MemoryMiB: 384})
-	api.waitZero(vm)
+	api.waitZero()
 }
 
 // A blocked object read keeps a real worker busy without engine metrics. A
@@ -260,5 +260,5 @@ func TestActivePressureGapAndConcurrentAdmission(t *testing.T) {
 	}
 	api.release()
 	api.waitResult("held", 1)
-	api.waitZero(vm)
+	api.waitZero()
 }

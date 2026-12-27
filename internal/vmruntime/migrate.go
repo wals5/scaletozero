@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/scaling/pressure"
 	"github.com/wals5/scaletozero/internal/vm/node"
 	"github.com/wals5/scaletozero/internal/vm/qmp"
 )
@@ -43,9 +44,10 @@ func (r *Runtime) migrate(ctx context.Context, plan move) error {
 		return err
 	}
 	defer r.end(m)
-	if plan.from != "" {
+	automatic := plan.from != ""
+	if automatic {
 		r.mu.Lock()
-		active := m.requests > 0 && m.host == plan.from
+		active := m.canAutoMove() && m.host == plan.from
 		r.mu.Unlock()
 		if !active {
 			return ErrConflict
@@ -73,6 +75,22 @@ func (r *Runtime) migrate(ctx context.Context, plan move) error {
 			return fmt.Errorf("%w: %w", ErrConflict, err)
 		}
 		return fmt.Errorf("check migration source: %w", err)
+	}
+	// The operation lock now excludes resizing. Recheck the actual balloon
+	// before reserving the worker or launching a destination.
+	if automatic {
+		actual, err := src.Memory(ctx)
+		if err != nil {
+			return fmt.Errorf("verify migration RAM: %w", err)
+		}
+		if *s.Active == 0 || actual != m.spec.MemoryMiB*mib {
+			return ErrConflict
+		}
+	} else if m.auto != nil && m.reduced && *s.Active > 0 {
+		sample, err := readPressure(ctx, m, src, s)
+		if err != nil || !canMoveReduced(*r.config.Pressure, sample) {
+			return fmt.Errorf("%w: cannot verify memory reserve for migration; restore full RAM first", ErrConflict)
+		}
 	}
 	release, err := r.reserve(ctx, m, false)
 	if err != nil {
@@ -155,6 +173,13 @@ func (r *Runtime) migrate(ctx context.Context, plan move) error {
 	m.lastMigration = &timing
 	r.mu.Unlock()
 	return nil
+}
+
+// A manual move may preserve a reduced guest if it still meets the
+// same reserve required to run at that size. CPU-only changes need no RAM.
+func canMoveReduced(p pressure.Policy, s pressure.Sample) bool {
+	return s.Valid(p.Max) && s.MemoryMiB >= p.Min.MemoryMiB &&
+		(s.MemoryMiB == p.Max.MemoryMiB || pressure.HasReserve(s, s.MemoryMiB))
 }
 
 func copyState(ctx context.Context, old, dest node.Machine, source, dst *qmp.Client, timing *MigrationTiming) error {

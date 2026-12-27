@@ -69,29 +69,37 @@ type Decision struct {
 // History is owned by a single worker. Gaps discard evidence, never the
 // cooldown. Each reduction requires a new uninterrupted low-pressure window.
 type History struct {
-	last                Sample
-	cpuLow, memLow      time.Time
-	highCPU, lowMemory  int
-	peakAvailable       int64
-	quietUntil, retryAt time.Time
+	last                      Sample
+	cpuLow, memLow            time.Time
+	highCPU, lowMemory        int
+	peakAvailable             int64
+	quietUntil, retryGrowthAt time.Time
 }
 
 func (h *History) Reset() {
-	*h = History{quietUntil: h.quietUntil, retryAt: h.retryAt}
+	*h = History{quietUntil: h.quietUntil, retryGrowthAt: h.retryGrowthAt}
 }
 
-func (h *History) Changed(now time.Time, p Policy, failed bool) {
+func (h *History) Changed(now time.Time, p Policy) {
 	h.Reset()
 	h.quietUntil = now.Add(p.Cooldown)
-	if failed {
-		h.retryAt = now.Add(2 * p.Interval)
+}
+
+// A failed hotplug or reclaim must not delay emergency RAM relief.
+// Preserve reclaim counters but never take CPU deltas across an uncertain change.
+func (h *History) Failed(now time.Time, p Policy, base Sample, action string) {
+	h.Changed(now, p)
+	h.last = base
+	h.last.At, h.last.Active = now, 0
+	if action == GrowMemory {
+		h.retryGrowthAt = now.Add(2 * p.Interval)
 	}
 }
 
 // Applied preserves emergency counters across the change, but deliberately
 // leaves Active unset so CPU deltas cannot span a topology change.
 func (h *History) Applied(now time.Time, p Policy, base Sample, target Size) {
-	h.Changed(now, p, false)
+	h.Changed(now, p)
 	// A fast allocation immediately after a resize still needs relief. Account
 	// for the expected change in available bytes from ballooning itself.
 	h.last = Sample{At: now, Size: target, OOMKills: base.OOMKills, DirectScans: base.DirectScans,
@@ -136,7 +144,8 @@ func (h *History) Observe(p Policy, s Sample) Decision {
 	// Even before the low watermark, restore if the most recent
 	// allocation rate would exhaust usable memory within two more polls.
 	drop := last.AvailableMiB - s.AvailableMiB
-	afterResize := last.Active == 0 && last.Admissions == s.Admissions && last.Size == s.Size &&
+	// A lost CPU hotplug reply invalidates CPU deltas, not a RAM trend.
+	afterResize := last.Active == 0 && last.Admissions == s.Admissions && last.MemoryMiB == s.MemoryMiB &&
 		s.At.After(last.At) && s.At.Sub(last.At) <= 3*p.Interval
 	urgent := s.AvailableMiB <= max(96, s.MemoryMiB/6) ||
 		((continuous || afterResize) && drop >= 32 && s.AvailableMiB <= 2*drop+96) ||
@@ -146,10 +155,10 @@ func (h *History) Observe(p Policy, s Sample) Decision {
 	} else {
 		h.lowMemory = 0
 	}
-	if s.At.Before(h.retryAt) {
-		return d
-	}
 	if s.MemoryMiB < p.Min.MemoryMiB || (s.MemoryMiB < p.Max.MemoryMiB && (urgent || h.lowMemory >= 2)) {
+		if s.At.Before(h.retryGrowthAt) {
+			return d
+		}
 		d.Target.MemoryMiB = p.Max.MemoryMiB
 		d.Action = GrowMemory
 		return d

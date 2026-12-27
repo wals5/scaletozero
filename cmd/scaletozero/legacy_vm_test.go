@@ -20,7 +20,7 @@ func TestVMLegacyTCGRejected(t *testing.T) {
 	}
 	t.Setenv("STZ_TEST_QEMU", qemu)
 	t.Setenv("STZ_TEST_ACCEL", "tcg")
-	api := startVMController(t, 1, "--vm-hosts="+vmnodes.Start(t), "--max-workers=1")
+	api := startVMController(t, 1, "--vm-ports=8080", "--vm-hosts="+vmnodes.Start(t), "--max-workers=1")
 	vm, first := api.holdFirstJob()
 
 	body := fmt.Sprintf(`{"uid":%q,"target":"b"}`, vm.UID)
@@ -45,5 +45,6 @@ func TestVMLegacyTCGRejected(t *testing.T) {
 	if got := api.waitResult("held", 1); got.Attempt != first.Attempt || got.Worker != first.Worker || api.reads.Load() != 1 {
 		t.Fatalf("request replayed: %+v, GETs %d", got, api.reads.Load())
 	}
-	api.waitZero(vm)
+	api.waitZero()
+	checkForwardClosed(t, vm)
 }

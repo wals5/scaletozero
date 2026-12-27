@@ -21,6 +21,10 @@ import (
 
 const upgrade = "stz-stream"
 
+// ErrInvalidSpec distinguishes an explicit launch rejection (for example,
+// a node that cannot decode a template request) from a temporary outage.
+var ErrInvalidSpec = errors.New("VM node rejected the launch specification")
+
 type stream struct {
 	net.Conn
 	r *bufio.Reader
@@ -114,8 +118,13 @@ func (r *remote) open(ctx context.Context, path string, payload any) (net.Conn, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if resp.StatusCode == http.StatusInsufficientStorage && path == "/launch" {
-		return nil, nil, ErrCapacity
+	if path == "/launch" {
+		switch resp.StatusCode {
+		case http.StatusBadRequest:
+			return nil, nil, ErrInvalidSpec
+		case http.StatusInsufficientStorage:
+			return nil, nil, ErrCapacity
+		}
 	}
 	if resp.StatusCode != 101 || resp.Header.Get("Upgrade") != upgrade {
 		return nil, nil, fmt.Errorf("node %s: %s", path, resp.Status)

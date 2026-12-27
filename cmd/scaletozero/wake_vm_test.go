@@ -99,7 +99,7 @@ func TestVMWakeLatency(t *testing.T) {
 				t.Fatalf("unexpected template size for %s: %d bytes", mode, imageBytes)
 			}
 			ids, uids := map[string]bool{vm.ID: true}, map[string]bool{vm.UID: true}
-			api.waitZero(vm)
+			api.waitZero()
 			var reads, completions []time.Duration
 			for i := 1; i <= trials; i++ {
 				vm, get, done := api.measureWake(fmt.Sprintf("wake-%d", i), mode)
@@ -110,7 +110,7 @@ func TestVMWakeLatency(t *testing.T) {
 					t.Fatalf("changed template size: got %d, want %d", vm.SnapshotBytes, imageBytes)
 				}
 				ids[vm.ID], uids[vm.UID] = true, true
-				api.waitZero(vm)
+				api.waitZero()
 				reads, completions = append(reads, get), append(completions, done)
 				t.Logf("startup=%s trial=%d submit_to_get_ms=%.2f submit_to_success_ms=%.2f",
 					mode, i, float64(get)/float64(time.Millisecond), float64(done)/float64(time.Millisecond))
@@ -128,7 +128,7 @@ func TestVMWakeLatency(t *testing.T) {
 
 func TestVMWarmPool(t *testing.T) {
 	api := &vmController{t: t, readAt: make(chan time.Time, 1)}
-	api.startWithStore(1, "--vm-warm-pool=1", "--max-workers=2", "--slots=1", "--interval=1m", "--idle-timeout=1s")
+	api.startWithStore(1, "--vm-ports=8080", "--vm-warm-pool=1", "--max-workers=2", "--slots=1", "--interval=1m", "--idle-timeout=1s")
 	waitReady := func(workers, running int, after time.Time) time.Time {
 		t.Helper()
 		for until := time.Now().Add(40 * time.Second); ; {
@@ -194,7 +194,7 @@ func TestSnapshotStatusAtZero(t *testing.T) {
 	api.submit("prime", 202)
 	api.waitResult("prime", 1)
 	first := api.onlyVM()
-	api.waitZero(first)
+	api.waitZero()
 	api.request("template", "", 200, &state)
 	if state.State != "ready" || state.Bytes == 0 || state.Bytes != first.SnapshotBytes {
 		t.Fatal(state, first)

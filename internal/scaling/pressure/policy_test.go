@@ -126,7 +126,7 @@ func TestCPUHysteresisAndCooldown(t *testing.T) {
 	advance(&s, 80)
 	expect(t, &h, s, 80, GrowCPU, Size{3, 512})
 	s.CPUs = 3
-	h.Changed(s.At, testPolicy(), false)
+	h.Changed(s.At, testPolicy())
 	h.Reset() // a gap must not erase the cooldown
 	advance(&s, 90)
 	expect(t, &h, s, -1, "", s.Size)
@@ -137,7 +137,7 @@ func TestCPUHysteresisAndCooldown(t *testing.T) {
 	advance(&s, 90)
 	expect(t, &h, s, 90, GrowCPU, Size{4, 512})
 	s.CPUs = 4
-	h.Changed(s.At, testPolicy(), false)
+	h.Changed(s.At, testPolicy())
 	for range 8 {
 		advance(&s, 100)
 		if got := h.Observe(testPolicy(), s); got.Action != "" {
@@ -158,7 +158,7 @@ func TestCPUReductionNeedsFreshLowWindow(t *testing.T) {
 	advance(&s, 30)
 	expect(t, &h, s, 30, ReduceCPU, Size{1, 256})
 	s.CPUs = 1
-	h.Changed(s.At, testPolicy(), false)
+	h.Changed(s.At, testPolicy())
 	for range 12 {
 		advance(&s, 0)
 		if got := h.Observe(testPolicy(), s); got.Action != "" {
@@ -177,7 +177,7 @@ func TestMemoryGrowthBypassesCooldown(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			var h History
 			s := sample()
-			h.Changed(s.At, testPolicy(), false)
+			h.Changed(s.At, testPolicy())
 			expect(t, &h, s, -1, "", s.Size)
 			advance(&s, 80)
 			change(&s)
@@ -199,7 +199,7 @@ func TestMemoryGrowthBypassesCooldown(t *testing.T) {
 	}
 	advance(&s, 50)
 	expect(t, &h, s, 50, GrowMemory, Size{2, 4096})
-	h.Changed(s.At, testPolicy(), true)
+	h.Failed(s.At, testPolicy(), s, GrowMemory)
 	h.Reset()
 	s.AvailableMiB = 0
 	advance(&s, 50)
@@ -387,4 +387,34 @@ func TestRapidAllocationImmediatelyAfterResize(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFailedAdjustmentDoesNotDelayEmergencyGrowth(t *testing.T) {
+	for _, action := range []string{GrowCPU, ReduceCPU, ReduceMemory} {
+		t.Run(action, func(t *testing.T) {
+			for _, trigger := range []func(*Sample){
+				func(s *Sample) { s.AvailableMiB, s.FreeMiB = 32, 12 },
+				func(s *Sample) { s.DirectScans++ },
+				func(s *Sample) { s.OOMKills++ },
+				func(s *Sample) { s.AvailableMiB -= 100 },
+			} {
+				var h History
+				s := sample()
+				h.Failed(s.At, testPolicy(), s, action)
+				advance(&s, 95)
+				trigger(&s)
+				expect(t, &h, s, -1, GrowMemory, Size{2, 4096})
+			}
+		})
+	}
+}
+
+func TestRapidAllocationAfterLostCPUReply(t *testing.T) {
+	var h History
+	s := sample()
+	h.Failed(s.At, testPolicy(), s, GrowCPU)
+	advance(&s, 95)
+	s.CPUs++ // The hotplug succeeded but the guest reply was lost.
+	s.AvailableMiB -= 100
+	expect(t, &h, s, -1, GrowMemory, Size{3, 4096})
 }

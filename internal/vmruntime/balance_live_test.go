@@ -72,6 +72,14 @@ func TestAutomaticCapacityMigration(t *testing.T) {
 	if err := probe.check(); err != nil {
 		t.Fatal(err)
 	}
+	// A manual change must update automatic placement even without
+	// a pressure sampler.
+	if _, err := r.Resize(ctx, w.ID, w.UID, Size{2, 480}); err != nil {
+		t.Fatal(err)
+	}
+	if !r.vms[w.ID].manualLowRAM {
+		t.Fatal("manual reduction was not recorded")
+	}
 	release, ok := r.BeginDispatch(w)
 	if !ok {
 		t.Fatal("expected dispatch")
@@ -94,6 +102,19 @@ func TestAutomaticCapacityMigration(t *testing.T) {
 		t.Fatal("task exited early", err)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+
+	plan := move{id: w.ID, uid: w.UID, from: "a", to: "b"}
+	if err := r.migrate(ctx, plan); !errors.Is(err, ErrConflict) {
+		t.Fatal("moved a busy guest with reduced RAM", err)
+	}
+	assertBudget("b", 0)
+	if _, err := r.Resize(ctx, w.ID, w.UID, Size{2, 512}); err != nil {
+		t.Fatal(err)
+	}
+
+	if r.vms[w.ID].manualLowRAM {
+		t.Fatal("verified full RAM did not restore migration eligibility")
 	}
 
 	other := node.Spec{ID: "other", UID: protocol.NewID(), MAC: "02:01:02:03:04:05", CPUs: 2, MemoryMiB: 512, Incoming: true}

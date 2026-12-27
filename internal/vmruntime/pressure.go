@@ -120,7 +120,7 @@ func (r *Runtime) observePressure(ctx context.Context, m *machine, p pressure.Po
 	revision, version := m.auto.revision, m.dispatchVersion
 	r.mu.Unlock()
 	if *seen != revision {
-		h.Changed(time.Now(), p, false)
+		h.Changed(time.Now(), p)
 		*seen = revision
 	}
 
@@ -199,7 +199,7 @@ func (r *Runtime) sampleActive(ctx, probe context.Context, m *machine, p pressur
 		m.auto.memoryMiB = d.Target.MemoryMiB
 		h.Applied(now, p, sample, d.Target)
 	} else {
-		h.Changed(now, p, true)
+		h.Failed(now, p, sample, d.Action)
 	}
 	r.mu.Lock()
 	if err != nil {

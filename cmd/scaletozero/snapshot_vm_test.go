@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/wals5/scaletozero/internal/testutil/vmnodes"
@@ -21,7 +22,7 @@ func TestSnapshotCloneAndMigrate(t *testing.T) {
 	if seed.Startup != "template" || seed.SnapshotBytes == 0 {
 		t.Fatal("no template", seed)
 	}
-	api.waitZero(seed)
+	api.waitZero()
 	api.submit("left", 202)
 	select {
 	case <-api.started:
@@ -42,7 +43,7 @@ func TestSnapshotCloneAndMigrate(t *testing.T) {
 	if right.ID == left.ID {
 		right = clones[1]
 	}
-	if second.Worker != right.ID || right.Startup != "snapshot" || right.UID == left.UID || right.UID == seed.UID || right.Forwards[8080] == left.Forwards[8080] {
+	if second.Worker != right.ID || right.Startup != "snapshot" || right.UID == left.UID || right.UID == seed.UID || len(left.Forwards)+len(right.Forwards) != 0 {
 		t.Fatal("reused active identity", second, clones)
 	}
 	api.request("vms/"+left.ID+"/resize", fmt.Sprintf(`{"uid":%q,"cpus":1,"memory_mib":512}`, left.UID), 200, nil)
@@ -54,7 +55,11 @@ func TestSnapshotCloneAndMigrate(t *testing.T) {
 	if j := api.waitResult("left", 1); j.Worker != left.ID || api.reads.Load() != 3 {
 		t.Fatal("lost or replayed work", j, api.reads.Load())
 	}
-	api.waitZero(left)
-	checkForwardClosed(t, right)
+	api.waitZero()
+	for _, host := range hosts.Nodes {
+		if files, err := os.ReadDir(host.Dir); err != nil || len(files) != 0 {
+			t.Fatal("snapshot clone sockets retained at zero", files, err)
+		}
+	}
 	t.Logf("two independent clones and a live move from %d-byte snapshot", seed.SnapshotBytes)
 }
