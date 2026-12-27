@@ -10,8 +10,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/wals5/scaletozero/internal/objectworker"
 	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/storage"
 )
 
 type command struct {
@@ -50,8 +50,8 @@ type spool struct {
 
 func (s *spool) Write(p []byte) (int, error) {
 	if int64(len(p)) > s.limit-s.size {
-		s.cancel(objectworker.ErrTooLarge)
-		return 0, objectworker.ErrTooLarge
+		s.cancel(storage.ErrTooLarge)
+		return 0, storage.ErrTooLarge
 	}
 	n, err := s.file.Write(p)
 	if err != nil {

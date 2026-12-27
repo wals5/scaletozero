@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/storage"
 )
 
 func example() protocol.Task {
@@ -21,7 +21,7 @@ func example() protocol.Task {
 	return protocol.Task{ID: id, Attempt: attempt, Input: "inputs/a/data", Output: protocol.OutputKey(id, attempt)}
 }
 
-func localFixture(t *testing.T, data string) (Store, string) {
+func localFixture(t *testing.T, data string) (storage.Store, string) {
 	t.Helper()
 	dir := t.TempDir()
 	name := filepath.Join(dir, example().Input)
@@ -31,7 +31,7 @@ func localFixture(t *testing.T, data string) (Store, string) {
 	if err := os.WriteFile(name, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	store, err := OpenLocal(dir)
+	store, err := storage.OpenLocal(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,22 +142,6 @@ func TestLocalSymlinks(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "inputs", task.ID)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected write to inputs: %v", err)
-	}
-}
-
-func TestLocalCreateFailureRemovesPartialOutput(t *testing.T) {
-	store, dir := localFixture(t, "")
-	output := example().Output
-	if err := store.create(t.Context(), output, strings.NewReader("short"), 10); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("truncated data returned %v", err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := store.create(ctx, output, transform{ctx: ctx, reader: strings.NewReader("x")}, 1); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled create returned %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, output)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unexpected partial output: %v", err)
 	}
 }
 

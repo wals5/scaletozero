@@ -15,8 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wals5/scaletozero/internal/objectworker"
 	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/storage"
+	"github.com/wals5/scaletozero/internal/storage/objecttask"
 )
 
 func newTask() protocol.Task {
@@ -37,13 +38,13 @@ func TestCommandLocal(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "inputs"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	store, err := openStore(dir)
+	store, err := storage.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 	cmd := command{argv: []string{"/bin/cat"}, limit: 128 << 10}
-	h := handler(store, cmd, 5*time.Second)
+	h := objecttask.New(store, 5*time.Second, cmd.process)
 	if r := work(h, protocol.Task{}); r.Code != 400 {
 		t.Fatal(r.Code)
 	}
@@ -98,12 +99,13 @@ func s3Fixture(t *testing.T, serve http.HandlerFunc, binary string) http.Handler
 	t.Setenv("STZ_S3_BUCKET", "command-tests")
 	t.Setenv("AWS_ACCESS_KEY_ID", "example")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "example-secret")
-	store, err := openStore("")
+	store, err := storage.Open("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	return handler(store, command{argv: []string{binary}, limit: objectworker.MaxObjectSize}, 5*time.Second)
+	cmd := command{argv: []string{binary}, limit: storage.MaxObjectSize}
+	return objecttask.New(store, 5*time.Second, cmd.process)
 }
 
 func TestDrainDuringInput(t *testing.T) {

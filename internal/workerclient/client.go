@@ -92,14 +92,11 @@ func (c *Client) Status(ctx context.Context, w runtime.Instance) (protocol.Statu
 }
 
 func (c *Client) Work(ctx context.Context, w runtime.Instance, t protocol.Task) (protocol.Result, error) {
-	var result protocol.Result
-	if err := c.call(ctx, w, "POST", "/work", &t, 200, &result); err != nil {
+	var reply protocol.WorkResponse
+	if err := c.call(ctx, w, "POST", "/work", &t, 200, &reply); err != nil {
 		return protocol.Result{}, err
 	}
-	if result.Output != t.Output || result.Bytes < 0 {
-		return protocol.Result{}, errors.New("invalid result pointer")
-	}
-	return result, nil
+	return reply.Result(t)
 }
 
 func (c *Client) Drain(ctx context.Context, w runtime.Instance) error {

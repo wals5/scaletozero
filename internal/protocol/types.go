@@ -26,6 +26,21 @@ type Result struct {
 	Bytes  int64  `json:"bytes"`
 }
 
+// WorkResponse is the wire form of a successful /work reply. Only the
+// receiver needs to distinguish an explicit zero from omitted or null bytes.
+// Persisted results keep their original value type.
+type WorkResponse struct {
+	Output string `json:"output"`
+	Bytes  *int64 `json:"bytes"`
+}
+
+func (r WorkResponse) Result(t Task) (Result, error) {
+	if r.Output == "" || r.Output != t.Output || r.Bytes == nil || *r.Bytes < 0 {
+		return Result{}, errors.New("invalid result pointer")
+	}
+	return Result{Output: r.Output, Bytes: *r.Bytes}, nil
+}
+
 type Phase string
 
 const (

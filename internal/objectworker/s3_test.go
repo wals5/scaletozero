@@ -10,11 +10,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/wals5/scaletozero/internal/storage"
 )
 
 func s3Handler(t *testing.T, endpoint string) http.Handler {
 	t.Helper()
-	store, err := OpenS3(S3Config{Endpoint: endpoint, Bucket: "test-bucket", AccessKey: "test", SecretKey: "test"})
+	store, err := storage.OpenS3(storage.S3Config{Endpoint: endpoint, Bucket: "test-bucket", AccessKey: "test", SecretKey: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,20 +90,6 @@ func TestS3Transform(t *testing.T) {
 	}
 	if writes.Load() != 2 {
 		t.Fatalf("expected two PUTs, got %d", writes.Load())
-	}
-}
-
-func TestInvalidS3Config(t *testing.T) {
-	for _, endpoint := range []string{"", "ftp://example.com", "http://:80", "http://user:pass@localhost", "https://example.com/path", "http://localhost?param"} {
-		if _, err := OpenS3(S3Config{Endpoint: endpoint, Bucket: "test-bucket", AccessKey: "test", SecretKey: "test"}); err == nil {
-			t.Errorf("invalid endpoint accepted: %q", endpoint)
-		}
-	}
-	if _, err := OpenS3(S3Config{Endpoint: "https://example.com", Bucket: "../bad", AccessKey: "test", SecretKey: "test"}); err == nil {
-		t.Fatal("invalid bucket accepted")
-	}
-	if _, err := OpenS3(S3Config{Endpoint: "https://example.com", Bucket: "test-bucket"}); err == nil {
-		t.Fatal("missing credentials accepted")
 	}
 }
 

@@ -1,4 +1,4 @@
-package objectworker
+package storage
 
 import (
 	"context"
@@ -21,7 +21,7 @@ func OpenLocal(dir string) (Store, error) {
 
 type local struct{ *os.Root }
 
-func (l *local) open(_ context.Context, key string) (io.ReadCloser, int64, error) {
+func (l *local) OpenInput(_ context.Context, key string) (io.ReadCloser, int64, error) {
 	info, err := l.Lstat("inputs")
 	if err != nil {
 		return nil, 0, err
@@ -47,7 +47,7 @@ func (l *local) open(_ context.Context, key string) (io.ReadCloser, int64, error
 	return f, info.Size(), err
 }
 
-func (l *local) create(ctx context.Context, key string, src io.Reader, size int64) error {
+func (l *local) CreateOutput(ctx context.Context, key string, src io.Reader, size int64) error {
 	dir := ""
 	for part := range strings.SplitSeq(path.Dir(key), "/") {
 		dir = path.Join(dir, part)

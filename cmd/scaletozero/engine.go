@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/wals5/scaletozero/internal/objectworker"
 	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/storage"
 )
 
 func (c *config) validateEngine(f *flag.FlagSet) error {
@@ -94,7 +94,7 @@ func (c *config) prepare() error {
 		}
 	}
 	if c.runtime != "kubernetes" && (c.adapter == "command" || c.forwardStorage) && c.commandRoot == "" {
-		store, err := objectworker.OpenS3(objectworker.S3Config{Endpoint: os.Getenv("STZ_S3_ENDPOINT"), Bucket: os.Getenv("STZ_S3_BUCKET"), AccessKey: os.Getenv("AWS_ACCESS_KEY_ID"), SecretKey: os.Getenv("AWS_SECRET_ACCESS_KEY")})
+		store, err := storage.Open(c.commandRoot)
 		if err != nil {
 			return fmt.Errorf("configure S3 (or use --command-root for local commands): %w", err)
 		}

@@ -186,7 +186,11 @@ func TestEngineResponses(t *testing.T) {
 		body  string
 		want  int
 	}{
-		{400, "invalid", 400}, {429, "busy", 429}, {500, "error", 500}, {200, "bad", 502}, {200, `{"output":"wrong"}`, 502},
+		{400, "invalid", 400}, {429, "busy", 429}, {500, "error", 500}, {200, "bad", 502}, {200, `{"output":"wrong","bytes":1}`, 502},
+		{200, `{"output":"` + descriptor.Output + `"}`, 502},
+		{200, `{"output":"` + descriptor.Output + `","bytes":null}`, 502},
+		{200, `{"output":"` + descriptor.Output + `","bytes":-1}`, 502},
+		{200, `{"output":"` + descriptor.Output + `","bytes":0}`, 200},
 		{200, strings.Repeat("X", protocol.MaxBody+1), 502}, {307, "redirect", 502},
 	} {
 		w := setup(t, func(rw http.ResponseWriter, r *http.Request) {

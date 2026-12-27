@@ -261,8 +261,13 @@ func (w *worker) work(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "engine connection lost", http.StatusBadGateway)
 		return
 	}
-	var result protocol.Result
-	if code != 200 || json.Unmarshal(out, &result) != nil || result.Output != t.Output || result.Bytes < 0 {
+	var reply protocol.WorkResponse
+	if code != 200 || json.Unmarshal(out, &reply) != nil {
+		http.Error(rw, "invalid engine response", http.StatusBadGateway)
+		return
+	}
+	result, err := reply.Result(t)
+	if err != nil {
 		http.Error(rw, "invalid engine response", http.StatusBadGateway)
 		return
 	}

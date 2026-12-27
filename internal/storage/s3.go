@@ -1,4 +1,4 @@
-package objectworker
+package storage
 
 import (
 	"context"
@@ -56,7 +56,7 @@ type s3 struct {
 
 func (s *s3) Close() error { return nil }
 
-func (s *s3) open(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+func (s *s3) OpenInput(ctx context.Context, key string) (io.ReadCloser, int64, error) {
 	body, info, _, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
 	if minio.ToErrorResponse(err).Code == "NoSuchKey" {
 		return nil, 0, fs.ErrNotExist
@@ -64,7 +64,7 @@ func (s *s3) open(ctx context.Context, key string) (io.ReadCloser, int64, error)
 	return body, info.Size, err
 }
 
-func (s *s3) create(ctx context.Context, key string, src io.Reader, size int64) error {
+func (s *s3) CreateOutput(ctx context.Context, key string, src io.Reader, size int64) error {
 	opts := minio.PutObjectOptions{DisableMultipart: true}
 	opts.SetMatchETagExcept("*")
 	_, err := s.client.Client.PutObject(ctx, s.bucket, key, src, size, opts)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/wals5/scaletozero/internal/objectworker"
 	"github.com/wals5/scaletozero/internal/protocol"
+	"github.com/wals5/scaletozero/internal/storage"
 )
 
 func TestUploadBarriers(t *testing.T) {
@@ -75,7 +76,7 @@ func TestUploadBarriers(t *testing.T) {
 			t.Fatalf("unexpected gate %s %q %v", resp.Status, txt, err)
 		}
 	}
-	store, err := objectworker.OpenS3(objectworker.S3Config{Endpoint: s3.URL, Bucket: "stz-tests", AccessKey: "test", SecretKey: "test"})
+	store, err := storage.OpenS3(storage.S3Config{Endpoint: s3.URL, Bucket: "stz-tests", AccessKey: "test", SecretKey: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}

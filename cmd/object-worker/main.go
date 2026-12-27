@@ -1,4 +1,4 @@
-// object-worker runs a streaming object transform under compute_ctl.
+// object-worker is an example synchronous HTTP engine for compute_ctl.
 package main
 
 import (
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/wals5/scaletozero/internal/objectworker"
+	"github.com/wals5/scaletozero/internal/storage"
 )
 
 func main() {
@@ -34,7 +35,7 @@ func run(addr, root, operation string, delay time.Duration) error {
 	if err != nil || !ap.Addr().IsLoopback() || ap.Port() == 0 {
 		return errors.New("STZ_ENGINE_ADDR must be a loopback IP:port")
 	}
-	store, err := openStore(root)
+	store, err := storage.Open(root)
 	if err != nil {
 		return err
 	}
@@ -56,18 +57,4 @@ func run(addr, root, operation string, delay time.Duration) error {
 		defer cancel()
 		return server.Shutdown(shutdown)
 	}
-}
-
-func openStore(root string) (objectworker.Store, error) {
-	if root != "" {
-		return objectworker.OpenLocal(root)
-	}
-	return objectworker.OpenS3(objectworker.S3Config{
-		Endpoint:     os.Getenv("STZ_S3_ENDPOINT"),
-		Bucket:       os.Getenv("STZ_S3_BUCKET"),
-		Region:       os.Getenv("STZ_S3_REGION"),
-		AccessKey:    os.Getenv("AWS_ACCESS_KEY_ID"),
-		SecretKey:    os.Getenv("AWS_SECRET_ACCESS_KEY"),
-		SessionToken: os.Getenv("AWS_SESSION_TOKEN"),
-	})
 }

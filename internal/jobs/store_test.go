@@ -174,3 +174,26 @@ func TestSubmittedCoalescesOnlyNewJobs(t *testing.T) {
 	default:
 	}
 }
+
+// Claim is durable before the dispatcher can write a byte to the worker.
+func TestCrashBeforeFirstDispatchConsumesAttempt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue")
+	s, err := Open(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	submit(t, s, "unsent")
+	claim(t, s, "unsent")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	j, err := s.Get("unsent")
+	if err != nil || j.State != Failed || j.Attempts != 1 || j.Result != nil {
+		t.Fatal(j, err)
+	}
+}

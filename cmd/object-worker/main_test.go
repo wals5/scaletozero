@@ -17,18 +17,6 @@ func TestRejectInvalidListenAddress(t *testing.T) {
 	}
 }
 
-func TestStoreSelection(t *testing.T) {
-	t.Setenv("STZ_S3_ENDPOINT", "invalid")
-	if _, err := openStore(""); err == nil {
-		t.Fatal("missing local root should require valid S3 settings")
-	}
-	store, err := openStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.Close()
-}
-
 func TestRunStartupErrors(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

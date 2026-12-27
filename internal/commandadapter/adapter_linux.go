@@ -8,11 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"os/exec"
 	"time"
 
-	"github.com/wals5/scaletozero/internal/objectworker"
+	"github.com/wals5/scaletozero/internal/storage"
+	"github.com/wals5/scaletozero/internal/storage/objecttask"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,7 +28,7 @@ func Run(ctx context.Context, addr, root string, argv []string, timeout time.Dur
 	if _, err := exec.LookPath(argv[0]); err != nil {
 		return err
 	}
-	store, err := openStore(root)
+	store, err := storage.Open(root)
 	if err != nil {
 		return err
 	}
@@ -36,9 +36,9 @@ func Run(ctx context.Context, addr, root string, argv []string, timeout time.Dur
 	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
 		return err
 	}
-	cmd := command{argv: argv, limit: objectworker.MaxObjectSize}
+	cmd := command{argv: argv, limit: storage.MaxObjectSize}
 	server := &http.Server{
-		Addr: addr, Handler: handler(store, cmd, timeout),
+		Addr: addr, Handler: objecttask.New(store, timeout, cmd.process),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		ReadTimeout: 5 * time.Second, IdleTimeout: time.Minute,
 	}
@@ -52,24 +52,4 @@ func Run(ctx context.Context, addr, root string, argv []string, timeout time.Dur
 		defer cancel()
 		return server.Shutdown(shutdown)
 	}
-}
-
-func openStore(root string) (objectworker.Store, error) {
-	if root != "" {
-		return objectworker.OpenLocal(root)
-	}
-	return objectworker.OpenS3(objectworker.S3Config{
-		Endpoint: os.Getenv("STZ_S3_ENDPOINT"), Bucket: os.Getenv("STZ_S3_BUCKET"),
-		Region: os.Getenv("STZ_S3_REGION"), AccessKey: os.Getenv("AWS_ACCESS_KEY_ID"),
-		SecretKey: os.Getenv("AWS_SECRET_ACCESS_KEY"), SessionToken: os.Getenv("AWS_SESSION_TOKEN"),
-	})
-}
-
-func handler(store objectworker.Store, cmd command, timeout time.Duration) http.Handler {
-	work := objectworker.WorkHandler(store, 0, cmd.process)
-	return objectworker.TaskHandler(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
-		defer cancel()
-		work(w, r.WithContext(ctx))
-	})
 }

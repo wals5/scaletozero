@@ -57,6 +57,18 @@ func TestClient(t *testing.T) {
 	}
 }
 
+func TestEmptyOutput(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"output":"results/expected","bytes":0}`)
+	}))
+	defer server.Close()
+	task := protocol.Task{Output: "results/expected"}
+	got, err := New("key", time.Second).Work(t.Context(), runtime.Instance{URL: server.URL}, task)
+	if err != nil || got.Output != task.Output || got.Bytes != 0 {
+		t.Fatal(got, err)
+	}
+}
+
 func TestReserveActive(t *testing.T) {
 	paths := make(chan string, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +110,9 @@ func TestInvalidReplies(t *testing.T) {
 		{200, `{"id":"abc","phase":"Ready","slots":1,"active":-1}`, false},
 		{200, `{"id":"abc","phase":"Other","slots":1,"active":0}`, false},
 		{200, `{"output":"results/other","bytes":1}`, false},
+		{200, `{"output":"results/expected"}`, false},
+		{200, `{"output":"results/expected","bytes":null}`, false},
+		{200, `{"output":"results/expected","bytes":-1}`, false},
 		{200, strings.Repeat(" ", protocol.MaxBody+1), false},
 		{404, "private", true}, {409, "busy", false}, {429, "busy", false}, {503, "unavailable", false}, {307, "", false},
 	} {
