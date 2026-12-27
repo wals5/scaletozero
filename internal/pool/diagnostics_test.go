@@ -271,9 +271,20 @@ func TestCancellationBetweenCountAndClaim(t *testing.T) {
 	f := setup(t, 1, 1)
 	r := &cancelAtClaim{inventory: f.rt, f: f}
 	f.runtime = r
-	r.Create(f.ctx, "one")
+	i, _ := r.Create(f.ctx, "one")
 	f.enqueue("race")
 	f.tick(1)
+	// Like Run, consume a late readiness reply before checking the first
+	// dispatch. Never repeat a tick that already attempted the claim.
+	if f.workers[i.UID].probe != nil {
+		select {
+		case p := <-f.probed:
+			p.finished = true
+		case <-time.After(time.Second):
+			t.Fatal("missing readiness reply")
+		}
+		f.tick(1)
+	}
 	if s := f.Snapshot(); !r.released || s.Queued != 0 || s.Target != 0 || f.job("race").Attempts != 0 {
 		t.Fatal("stale queue observation after cancellation", s)
 	}
