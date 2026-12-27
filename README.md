@@ -4,33 +4,20 @@
 
 [Try it with curl](#quick-start) · [Query S3 with DuckDB or Spark](docs/engines/analytics.md) · [Run batch jobs](#run-a-python-command) · [Deploy on Kubernetes](internal/kuberuntime/README.md#run-an-http-service) · [Use a VM snapshot](docs/oci.md#serve-http-from-a-local-image)
 
-[![The built-in proxy leases a live HTTP slot. The job API queues durable attempts. Both wake the same kind of worker pool. The supervisor launches the engine and tracks activity. Workers access storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits one result and the controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
+[![The built-in proxy leases a live HTTP slot. The job API queues durable attempts. Both wake the same kind of worker pool. The supervisor launches the engine and tracks activity. Workers access storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits at most one result pointer per job. The controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
 
-[Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [Migration pause](docs/testing.md#live-migration-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md)
+[Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [Migration pause](docs/testing.md#live-migration-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md) · [Design review](docs/architecture-review.md)
 
-## What sets it apart
+## What the pool provides
 
-| Capability | How it works |
+| Capability | Contract |
 | --- | --- |
-| **Serve ordinary HTTP** | Keep application paths, request bodies and streaming responses. The built-in proxy waits for a ready slot and never replays a forwarded request. |
-| **See why compute is still running** | `stz status` reports active work, pending launches, drain, uncertain activity or time to idle expiry. `stz wait --zero` checks that workers have actually disappeared. |
-| **Use an existing program** | The command adapter streams an input object to stdin, stages stdout and publishes it on success. A synchronous job engine can stay resident across tasks. |
-| **Keep results tied to the right engine** | A database belongs to one revision. An incompatible configuration stops startup before recovery. A retry keeps the original job history. |
-| **Bring a container image** | Use a Kubernetes init container to install the wrapper or build a VM filesystem from a local Linux amd64 image. Select an explicit command in either case. |
-| **Wake on demand** | A committed submission signals the scheduler. Completion and VM readiness release waiting work without waiting for the next regular poll. |
-| **Restore a ready engine from zero** | Set `startup.mode: snapshot`. Capture a VM after the engine reports ready and before its first request. A new VM restores the initialized engine with a fresh worker identity and gateway. The controller retains the template at zero VMs. |
-| **Keep a warm reserve** | For latency-sensitive pools, keep extra ready VMs and replenish them as work arrives. This costs idle capacity and is off by default. |
-| **One scaling policy across engines** | The controller sees queue depth, active leases, worker readiness and available slots. The supervisor and adapters translate those signals for the scheduler. |
-| **Adapt a running VM** | Linux counters and QEMU report pressure across the guest. Add a CPU for sustained load, restore RAM quickly under pressure and require a quiet window before each reduction. Engines need no metrics adapter. |
-| **Safe scale-in** | A blocked read still counts as active work. A lost activity sample resets the idle interval. The supervisor fences new work before it confirms drain. |
-| **Move a running VM** | Keep the gateway, TCP forwards and outbound NAT mappings in place. Move the Linux TCP stack with guest memory, then switch the active virtual NIC. |
-| **Stand by between jobs** | Opt into a smaller idle VM. The pool verifies online CPUs and balloon memory before assigning new work. The original idle deadline still controls scale-to-zero. |
-| **Place and move VMs** | Optionally reserve peak CPU and memory on each host, place new workers by available capacity and move a busy VM away from a pressured host. |
-| **Recover a queued job** | Configure fallback nodes for new VMs. If a live node disappears, retry unfinished jobs on a fresh worker with a new output key. Live HTTP exchanges fail on host loss. |
-| **Recoverable results** | Every attempt writes a unique object. A transaction selects one result for the job, even when an earlier attempt responds late. |
-| **Disposable compute** | An engine can restart with an empty cache. Only the controller database and object store must survive worker removal. |
+| **Zero idle workers** | With no warm reserve, the pool drains idle workers and waits for inventory to confirm removal. `stz status` explains blockers. `stz wait --zero` checks the observed pool. The controller stays online. |
+| **Automatic wake on demand** | A live HTTP request waits for a ready slot at the same URL. A committed batch job wakes the same scheduler. Only jobs persist across controller restarts. |
+| **Engine-independent execution** | `compute_ctl` starts a foreground process, checks readiness and tracks active work. Use a synchronous HTTP service, an HTTP job handler or a stdin/stdout command. Keep durable data in object storage. Local caches must be disposable. |
+| **Fast startup with initialized snapshots** | Opt into `startup.mode: snapshot` for a cloneable VM. The first launch captures a ready engine before any request. Later workers can restore it with a fresh identity. Restarting the controller drops the template. |
 
-Each controller manages **one pool of interchangeable, synchronous workers**. Choose a live service or a durable batch queue. A service has no job database. A job pool stores the queue and result pointers on disk. The [Spark example](docs/engines/analytics.md) runs a local driver. [Distributed Spark scheduling](docs/engines/spark.md) and controller high availability remain outside this implementation.
+Each controller owns **one pool of interchangeable workers**. Choose a service or a job queue. A worker must be able to restart from empty local state. The [Spark example](docs/engines/analytics.md) runs a local driver. [Distributed Spark scheduling](docs/engines/spark.md), background jobs that return before finishing and controller high availability are outside this contract.
 
 ## Quick start
 
@@ -146,7 +133,7 @@ Use `make vm` to build the controller, node daemon, minimal x86-64 Linux kernel 
 
 VM state restore runs from enabling incoming migration through QEMU reporting `running`. Worker readiness also includes gateway and VM launch, activation and resource checks. The first result includes the object read and query. These times overlap. Spark spent about 45 s after the object GET on the restored path.
 
-The [phase breakdown and first capture cost](docs/engines/analytics.md#vm-time-to-first-result) come from QEMU TCG software emulation on a shared host with a three-row CSV in a local S3 fixture. Values are medians of three runs except for one cold Spark run. Use `make analytics-vm-test` to measure your host. [VM timing fields](docs/vm.md#startup-timing) work with any engine.
+These historical timings predate parallel TCG on incoming guests. The [phase breakdown and first capture cost](docs/engines/analytics.md#vm-time-to-first-result) come from QEMU TCG software emulation on a shared host with a three-row CSV in a local S3 fixture. Values are medians of three runs except for one cold Spark run. Use `make analytics-vm-test` to measure your host. [VM timing fields](docs/vm.md#startup-timing) work with any engine.
 
 For long-running jobs, add the following flags before the engine command to enable [active VM resizing](docs/vm.md#active-vm-resizing). A worker starts at its ceiling. These settings let it shrink from 4 CPUs and 2 GiB to a floor of 1 CPU and 1 GiB when the workload permits.
 
@@ -159,7 +146,7 @@ Choose the floor for the engine's working set and possible bursts. To adapt CPUs
 
 For a pool with bursts of work, enable [automatic VM standby](docs/vm.md#automatic-standby) with `--vm-standby-after=15s --vm-idle-cpus=1 --vm-idle-memory-mib=384 --idle-timeout=1m`. At the default ceiling the guest goes from **2 CPUs / 512 MiB → 1 CPU / 384 MiB → zero**. A task arriving during standby restores the same VM before dispatch.
 
-With two VM hosts, `POST /v1/vms/{id}/migrate` moves a running guest. `POST /v1/vms/{id}/resize` adjusts online vCPUs and effective memory. Both operations require the worker UID from `GET /v1/vms`. The manual resize API requires an idle guest to reduce memory. Only the active policy can reclaim memory during work, with a fresh reserve check at each step.
+With two VM hosts, `POST /v1/vms/{id}/migrate` moves a running guest. `POST /v1/vms/{id}/resize` adjusts online vCPUs and effective memory. Both operations require the worker UID from `GET /v1/vms`. The manual resize API requires an idle guest to reduce memory. Only the active policy can reclaim memory during work, with a fresh reserve check at each step. [Automatic placement and balancing](docs/vm.md#capacity-and-automatic-migration) require host budgets. Automatic moves require full RAM. An explicit move of a pressure-reduced busy VM requires a new reserve check. Direct VM port forwards bypass activity accounting and are incompatible with service pools, snapshots, automatic resizing and standby.
 
 **Measure the pause with `make vm-migration-bench`.** Across [40 alternating moves](docs/testing.md#observed-migration-timings) on one shared TCG host, the median gap spanning the NIC switch fell from **210 to 183 ms**. QEMU reported **10.5 ms** of median source downtime in both groups. The worst optimized gap in that comparison was 395 ms. Every stream stayed connected. A separate seven-move run measured a 226 ms median gap across the switch.
 
@@ -201,7 +188,7 @@ Job IDs match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Submit a relative key under `inp
 | Engine endpoint | Required behavior |
 | --- | --- |
 | `GET /ready` | Return 200 when the process can accept work. |
-| `POST /work` | Read one task descriptor, durably create its output and return 200 with the exact assigned key and byte count. Keep the call open until work finishes. |
+| `POST /work` | Read one task descriptor, durably create its output and return 200 with the exact assigned key and byte count. Include a nonnegative integer `bytes`, even for empty output. Keep the call open until work finishes. |
 | Optional drain hook | On repeated POSTs, fence private work and return 200 with `{"fenced":true,"active":0}` only when safe to stop. |
 
 A task and its matching response look like this.
@@ -235,7 +222,7 @@ For a service, the [proxy](internal/proxy) places requests in a bounded in-memor
 
 ### 3. Start a worker
 
-[The pool](internal/pool) reconciles inventory through [three runtime operations](internal/runtime/runtime.go) for listing, creating and deleting workers. A retried create uses the same instance ID. The [local runtime](internal/localruntime) starts a process and tracks its exit. The [Kubernetes runtime](internal/kuberuntime) starts a standalone Pod with `restartPolicy: Never`, a fixed CPU and memory allocation and `/compute_ctl` as PID 1. The [VM runtime](internal/vmruntime) uses a [node agent](cmd/vm-node) or a local QEMU process. On cold boot, [Linux PID 1](cmd/vm-init) configures networking and starts `compute_ctl`. On [snapshot restore](internal/vmruntime/template.go) the guest resumes before admission, updates its wall clock and binds both control endpoints to the new worker ID. The scheduler verifies identity and capacity before making a claim.
+[The pool](internal/pool) reconciles inventory through [three runtime operations](internal/runtime/runtime.go) for listing, creating and deleting workers. [Creation](internal/pool/launch.go) runs one request at a time and rechecks demand between launches. Retries reuse the same ID. A lost reply keeps the launch visible until a subsequent successful inventory read. The controller checks retained Kubernetes Pods against the worker command, arguments and CPU and memory settings before queue recovery. The [local runtime](internal/localruntime) starts a process and tracks its exit. The [Kubernetes runtime](internal/kuberuntime) starts a standalone Pod with `restartPolicy: Never`, a fixed CPU and memory allocation and `/compute_ctl` as PID 1. The [VM runtime](internal/vmruntime) uses a [node agent](cmd/vm-node) or a local QEMU process. On cold boot, [Linux PID 1](cmd/vm-init) configures networking and starts `compute_ctl`. On [snapshot restore](internal/vmruntime/template.go) the guest resumes before admission, updates its wall clock and binds both control endpoints to the new worker ID. The scheduler verifies identity and capacity before making a claim.
 
 ### 4. Launch and supervise the engine
 
@@ -247,11 +234,11 @@ For a service, the proxy streams the request via `compute_ctl` to the engine. Th
 
 For a job pool, the dispatcher claims a task transactionally and sends its descriptor via `POST /work`. The HTTP engine or command adapter accesses storage directly. The lease stays active until a matching attempt commits. Readers must follow `GET /v1/jobs/{id}` and its `result.output`.
 
-Durable jobs use **at least once** execution. A restart recovers outstanding leases within the attempt limit. Transport errors, HTTP 408, 409, 429 and 5xx responses can retry. Other 4xx responses fail the job. Each attempt gets a unique output key. The example S3 engine lets the controller retry from a new input stream because the original stream cannot be rewound. The queue accepts exactly one successful result per ID. Unpublished objects can remain after interruption and need a separate retention policy.
+Jobs have a **bounded number of dispatch attempts**. The [queue](internal/jobs/store.go) records a claim before the network call. A crash at that point can spend the last attempt without executing the engine. A lost reply can cause repeated execution. A restart recovers outstanding leases within the attempt limit. Transport errors, HTTP 408, 409, 429 and 5xx responses can retry. Other 4xx responses fail the job. Each attempt gets a unique output key. The example S3 engine lets the controller retry from a new input stream because the original stream cannot be rewound. The queue commits at most one successful result pointer per job ID. External side effects must tolerate retries. Unpublished objects can remain after interruption and need a separate retention policy.
 
 ### 6. Observe load
 
-The [controller](cmd/scaletozero) reports admission blockers and backs off failed launches for 0.5 to 30 seconds while existing workers keep serving jobs. The controller polls `GET /status` for identity, phase, slot count and active work. It counts its own outstanding claims and each worker's active calls conservatively. `GET /metrics` exposes activity and available cgroup v2 counters for diagnostics. CPU utilization alone cannot prove idleness. During VM maintenance the controller keeps existing leases and skips new assignments. A separate QMP channel handles memory and migration, while the guest agent confirms the number of CPUs online.
+The [pool loop](internal/pool/run.go) owns worker state. Inventory reads, placement, retirement and job calls return results to it asynchronously. [Status probes](internal/pool/probe.go) share a 5 ms collection window. A late reply wakes the loop and can be used once if the worker and runtime state still match. Healthy workers can take work while a peer is slow. A blocked inventory read still delays new assignments. Failed launches back off for 0.5 to 30 seconds. The controller polls `GET /status` for identity, phase, slot count and active work. It counts its own outstanding claims and each worker's active calls conservatively. `GET /metrics` exposes activity and available cgroup v2 counters for diagnostics. CPU utilization alone cannot prove idleness. During VM maintenance the controller keeps existing leases and skips new assignments. A separate QMP channel handles memory and migration, while the guest agent confirms the number of CPUs online.
 
 With `--vm-auto-resize`, a [per-VM sampler](internal/vmruntime/pressure.go) combines accepted work, Linux CPU time, available and free memory, reclaim events and actual balloon size. The [policy](internal/scaling/pressure) sees only measurements and time. It discards stale history, waits out hotplug transients and gives memory relief priority over CPU adjustments. The [actuator](internal/vmruntime/active_resize.go) pauses new admissions, checks that the same work is still running, then verifies the result. A failed memory reduction triggers an attempt to restore full RAM.
 
@@ -261,7 +248,7 @@ Defaults are four workers, zero warm spares, one slot per worker, a one-second r
 
 ### 7. Drain, stop and wake again
 
-An idle candidate needs fresh activity of zero, no outstanding claim and an empty queue for the configured interval. The controller stops assigning work, then calls `POST /drain`. A 204 permits `POST /terminate`, which checks the gate again before signaling the engine. Busy or unknown activity blocks automatic shutdown. Once termination is acknowledged the controller watches runtime inventory for exit and removes the worker with an identity check. New arrivals can use other capacity while slow drain hooks run. A stalled launch with confirmed zero activity is retired after the startup timeout, even if demand has disappeared. The runtime can also withdraw an unstarted Pod or a never-dispatched VM without direct forwards. It must independently verify that no work could have reached the worker.
+An idle candidate needs fresh activity of zero, no outstanding claim and an empty queue for the configured interval. The controller stops assigning work, then calls `POST /drain`. A 204 permits `POST /terminate`, which checks the gate again before signaling the engine. Busy or unknown activity blocks automatic shutdown. Once termination is acknowledged the controller watches runtime inventory for exit and removes the worker with an identity check. New arrivals can use other capacity while slow drain hooks run. A stalled launch with confirmed zero activity is retired after the startup timeout, even if demand has disappeared. The runtime can also withdraw an unstarted Pod or a never-dispatched VM without direct forwards. It must independently verify that no work could have reached the worker. This rule also applies after a controller restart.
 
 ## Validation
 

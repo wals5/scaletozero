@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
      width="1480" height="2924" viewBox="0 0 1480 2924" role="img" aria-labelledby="title desc">
   <title id="title">ScaleToZero · Engine-independent compute</title>
-  <desc id="desc">A single controller hosts a pool in one of two modes. An ordinary HTTP request reaches the built-in proxy on a fixed port. The endpoint manager holds a bounded queue and leases a worker slot until the response finishes. HTTP traffic streams through compute_ctl without replay. For batch work the job API stores object keys in a durable queue and commits one output per job. Either demand source wakes the same scheduler from zero. A process, Kubernetes Pod or Linux VM runs compute_ctl and an engine. The supervisor checks readiness, tracks active calls and drains before shutdown. A Kubernetes init container can install the supervisor. A local image can supply the VM filesystem. Engines access object storage directly. With no active or pending work and no warm reserve, idle workers disappear. The controller keeps the service URL or job queue available. A new VM can boot cold or restore a pristine template and bind a fresh worker identity. A warm reserve keeps additional VMs running. Optional host budgets reserve CPU and RAM. Automatic balancing can move a busy VM to a host with capacity. The per-VM gateway preserves TCP forwarding and outbound NAT during a planned move, then disappears on scale to zero. Guest pressure and low memory alerts guide online CPU and memory changes.</desc>
+  <desc id="desc">A single controller hosts a pool in one of two modes. An ordinary HTTP request reaches the built-in proxy on a fixed port. The endpoint manager holds a bounded queue and leases a worker slot until the response finishes. HTTP traffic streams through compute_ctl without replay. For batch work the job API stores object keys in a durable queue and commits at most one result pointer per job. Either demand source wakes the same scheduler from zero. One event loop owns worker state. Independent status probes and runtime operations report their results to it. A process, Kubernetes Pod or Linux VM runs compute_ctl and an engine. The supervisor checks readiness, tracks active calls and drains before shutdown. A Kubernetes init container can install the supervisor. A local image can supply the VM filesystem. Engines access object storage directly. With no active or pending work and no warm reserve, idle workers disappear. The controller keeps the service URL or job queue available. A new VM can boot cold or restore a pristine template and bind a fresh worker identity. A warm reserve keeps additional VMs running. Optional host budgets reserve CPU and RAM. Automatic balancing can move a busy VM at full RAM to a host with capacity. The per-VM gateway preserves TCP forwarding and outbound NAT during a planned move, then disappears on scale to zero. Guest pressure and low memory alerts guide online CPU and memory changes.</desc>
   <defs>
     <style>
       text { font-family: Inter, "Segoe UI", Arial, "Liberation Sans", sans-serif; font-size: 22px; fill: #edf5ff }
@@ -90,7 +90,7 @@
       <rect x="1102" y="122" width="332" height="126" rx="12" class="control"/>
       <text x="1268" y="157" class="name blue">Job API + store</text>
       <text x="1268" y="194" class="note">Commit before reply</text>
-      <text x="1268" y="225" class="note">FIFO · retries · history</text>
+      <text x="1268" y="225" class="note">FIFO · bounded attempts</text>
     </g>
     <path class="wire task" d="M288 167H369"/>
     <path class="wire task" d="M372 202H291"/>
@@ -118,7 +118,7 @@
       <text x="579" y="200" class="note">Demand + reserve</text>
       <rect x="854" y="122" width="238" height="102" rx="12" class="control"/>
       <text x="973" y="164" class="name">Reconciler</text>
-      <text x="973" y="200" class="note">Worker IDs + slots</text>
+      <text x="973" y="200" class="note">UIDs · async probes</text>
       <rect x="1202" y="122" width="232" height="102" rx="12" class="control"/>
       <text x="1318" y="164" class="name">Runtime</text>
       <text x="1318" y="200" class="note">Process · Pod · VM</text>
@@ -210,7 +210,7 @@
       <text x="164" y="826" class="note">response ends</text>
       <path d="M65 852H263" stroke="#5481a8" stroke-width="1.5"/>
       <text x="164" y="893" class="link blue">Job attempt</text>
-      <text x="164" y="923" class="note">Commit one result</text>
+      <text x="164" y="923" class="note">At most one result</text>
       <text x="164" y="953" class="note">per job ID</text>
     </g>
     <path class="wire signal" d="M467 507H289"/>
@@ -237,10 +237,10 @@
       <path d="M1156 782H1434" stroke="#46627d" stroke-width="1.6"/>
       <text x="1295" y="825" class="name purple">Scale to zero</text>
       <text x="1295" y="861" class="note">No pending or active work</text>
-      <text x="1295" y="891" class="note">Idle · warm pool off</text>
+      <text x="1295" y="891" class="note">Idle · no warm reserve</text>
       <rect x="1154" y="923" width="282" height="70" rx="10" class="meta"/>
-      <text x="1295" y="953" class="link purple">Stale or missing data</text>
-      <text x="1295" y="981" class="note">Keep workers running</text>
+      <text x="1295" y="953" class="link purple">Confirm zero</text>
+      <text x="1295" y="981" class="note">No UIDs or open launches</text>
     </g>
   </g>
 
@@ -257,7 +257,7 @@
       <text x="566" y="1237" class="code gold">inputs/hour=09/</text>
       <rect x="790" y="1124" width="644" height="139" rx="12" class="data"/>
       <text x="1112" y="1165" class="name gold">Job output</text>
-      <text x="1112" y="1201" class="note">Each retry writes a new object</text>
+      <text x="1112" y="1201" class="note">Each attempt gets a unique key</text>
       <text x="1112" y="1237" class="code gold">results/{job}/{attempt}/data</text>
     </g>
     <path class="wire object" d="M566 1123V998"/>
@@ -269,7 +269,7 @@
   <g id="vm-wake">
     <rect x="24" y="1310" width="1432" height="380" rx="16" class="base"/>
     <text x="48" y="1353" class="section blue">VM STARTUP · EVENT-DRIVEN DISPATCH</text>
-    <text x="1432" y="1353" text-anchor="end" class="note">One template per engine revision</text>
+    <text x="1432" y="1353" text-anchor="end" class="note">Optional template · controller lifetime</text>
     <g text-anchor="middle">
       <rect x="48" y="1436" width="276" height="144" rx="12" class="control"/>
       <text x="186" y="1475" class="link blue">HTTP request or job</text>
@@ -294,7 +294,7 @@
       <text x="1265" y="1475" class="link green">Ready to dispatch</text>
       <text x="1265" y="1513" class="note">Verify ID and readiness</text>
       <text x="1265" y="1548" class="note">Lease a slot or claim a job</text>
-      <text x="740" y="1674" class="note">Capture once before any task · every clone gets its own gateway · failed restore falls back to cold boot</text>
+      <text x="740" y="1674" class="note">Capture before the first task · each clone gets a gateway · temporary host outages preserve the template</text>
     </g>
   </g>
 
@@ -350,7 +350,7 @@
       <text x="203" y="1891" class="note">Restore before dispatch</text>
       <text x="561" y="1824" class="link purple">Optional balancing</text>
       <text x="561" y="1860" class="note">Check host pressure</text>
-      <text x="561" y="1891" class="note">Move to available capacity</text>
+      <text x="561" y="1891" class="note">Require full guest RAM</text>
       <text x="919" y="1824" class="link gold">Host loss</text>
       <text x="919" y="1860" class="note">HTTP connections close</text>
       <text x="919" y="1891" class="note">Jobs can retry on a new VM</text>
@@ -371,8 +371,8 @@
         <path d="M452 2040H529" class="wire signal"/>
         <rect x="534" y="1974" width="412" height="132" rx="12" class="meta"/>
         <text x="740" y="2010" class="link purple">Pressure policy</text>
-        <text x="740" y="2046" class="note">Grow on sustained CPU or low RAM</text>
-        <text x="740" y="2080" class="note">Shrink after cooldown and quiet</text>
+        <text x="740" y="2046" class="note">Prioritize emergency RAM growth</text>
+        <text x="740" y="2080" class="note">Sustained CPU · gradual shrink</text>
 
         <path d="M947 2040H1025" class="wire request"/>
         <rect x="1029" y="1974" width="403" height="132" rx="12" class="control"/>

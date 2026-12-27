@@ -78,17 +78,21 @@ Additional scenarios kill a running engine and require a second attempt on a rep
 
 ## What each boundary protects
 
+See the [design review](architecture-review.md) for assumptions, counterexamples and limits of the evidence.
+
+- [Runtime I/O tests](../internal/pool/io_test.go) stall listing, creation, deletion and withdrawal through shutdown. The first result must commit in every case. While listing is blocked, a second claim must wait. In the other cases a healthy peer must accept it. Late probes lose authority after a UID, address or maintenance change or an inventory error.
+- [Wire result tests](../internal/protocol/result_test.go) distinguish zero output bytes from missing, null and negative counts. [Claim recovery](../internal/jobs/store_test.go) includes a crash after the durable claim and before the first dispatch.
 - [Scaling](../internal/scaling/policy_test.go) and [pool tests](../internal/pool/controller_test.go) advance observation times explicitly. They cover lost samples, a full pool, slow startup, an ambiguous create, a failed drain, arrivals during drain, delayed removal, lost workers and leases that protect result commits.
 - [Event tests](../internal/pool/run_test.go) use long regular intervals to distinguish notifications from polling. They cover bursts, retries, recovered jobs, free slots, runtime changes and timer backoff. [Warm reserve tests](../internal/pool/warm_test.go) check startup with an empty queue, replenishment, scale-in and replacement of lost workers.
 - [Endpoint tests](../internal/endpoint/manager_test.go) race cancellation against assignment and check FIFO limits. [Dispatch tests](../internal/pool/service_test.go) hold a drain hook open and withdraw all callers during the first launch in a burst. [Proxy tests](../internal/proxy/http_test.go) check failed admission, upgrades and an unresponsive upstream. [Service tests](../internal/supervisor/service_test.go) stream requests through both HTTP hops.
 - [Queue tests](../internal/jobs/store_test.go) reopen bbolt with unresolved claims, reject stale completions, preserve FIFO ordering and enforce retry limits.
 - [Supervisor tests](../internal/supervisor/http_test.go) exercise authenticated requests, readiness, admission gates and unknown activity. [CLI tests](../cmd/compute_ctl/main_test.go) run real child processes and verify signals and exit behavior.
 - [S3 protocol tests](../internal/objectworker/s3_test.go) use local HTTP fixtures to check signed requests, conditional writes and streaming under backpressure. The kind suite checks the stored bytes against MinIO.
-- [Fake Kubernetes client tests](../internal/kuberuntime/runtime_test.go) examine Pod configuration, isolation and ownership. [Envtest](../internal/kuberuntime/envtest_test.go) starts a real API server and etcd. The reconciler keeps three jobs queued behind two pending Pods. The test marks a Pod unschedulable, then failed, and submits a UID-conditional eviction for another Pod. The controller preserves the unrelated UID on each replacement. Envtest has no scheduler or kubelet, so it cannot demonstrate Pod execution.
+- [Fake Kubernetes client tests](../internal/kuberuntime/runtime_test.go) examine Pod configuration, isolation and ownership. [Envtest](../internal/kuberuntime/envtest_test.go) starts a real API server and etcd. The reconciler keeps three jobs queued behind two pending Pods. The test marks a Pod unschedulable, then failed, and submits a UID-conditional eviction for another Pod. The controller preserves the unrelated UID on each replacement. Test recovery after restart, a lost Create reply and changed launch arguments or resources on a retained Pod. Envtest has no scheduler or kubelet, so it cannot demonstrate Pod execution.
 
 ## Wake latency
 
-[The wake benchmark](../cmd/scaletozero/wake_vm_test.go) measures a real job from zero running VMs. The controller, queue and object store remain available. Both modes use event-driven dispatch. Each mode starts its own controller and database, runs one setup job, then waits for the VM inventory to empty and the previous TCP forward to close before each timed submission.
+[The wake benchmark](../cmd/scaletozero/wake_vm_test.go) measures a real job from zero running VMs. The controller, queue and object store remain available. Both modes use event-driven dispatch. Each mode starts its own controller and database, runs one setup job, then waits for the VM inventory to empty before each timed submission. Neither group enables extra port forwards.
 
 - **First GET** starts immediately before `POST /v1/jobs` and ends when the local S3-compatible fixture receives the engine's first object read through the VM gateway. This includes enqueueing, VM provisioning, activation, admission and the start of useful work.
 - **Success** uses the same start time and ends when the job API reports the committed result, polled at 1 ms intervals after the read. The test requires one attempt, one GET and one conditional PUT of `TEST` for the four-byte input `test`. It checks the result key, a fresh worker ID and UID, the startup path and the guest's CPU and memory. Shutdown time is excluded.
@@ -106,6 +110,8 @@ STZ_TEST_ACCEL=kvm make vm-bench  # requires a compatible host with /dev/kvm
 ```
 
 ### Observed results
+
+These measurements predate the incoming guest change in `1c0f788`. The [current launcher](../internal/vm/node/local.go) uses single-threaded TCG for cold boots and parallel TCG for multi-vCPU incoming guests, including snapshot restores. A fresh run measures both effects together.
 
 On one shared Linux host with an AMD EPYC 9V74 and a four-core CPU quota, we ran QEMU 10.0.13 with single-threaded TCG software emulation, Linux 6.12.60 in the guest and Go 1.24.3. Both groups used the same local VM runtime, initramfs, `compute_ctl` and `object-worker`. Each guest had 2 vCPUs and 512 MiB RAM. We allowed one worker, one slot, a 1 s reconciliation interval and a 1.5 s idle timeout. Standby, active resizing and the warm reserve were off. We ran the cold group first and the snapshot group second, allowing normal host page caching.
 
@@ -238,9 +244,9 @@ The [policy tests](../internal/scaling/pressure/policy_test.go) use explicit tim
 
 | Fault or transition | Check |
 | --- | --- |
-| [Repeated wake from zero](../cmd/scaletozero/wake_vm_test.go) | Confirm a new identity and complete object transfer on each cold boot and restore. Check that the template size remains constant and the previous forward closes. |
-| [Clones and live migration](../cmd/scaletozero/snapshot_vm_test.go) | Restore two workers from the same image. Block one GET, complete the other, resize only the blocked VM and move it to a second node daemon. Require the original attempt, no replay and cleanup of both forwards. |
-| [Failed restore or placement](../internal/vmruntime/template_live_test.go) | Block an incoming stream, disconnect the NIC and verify timely cancellation, release of scratch space and a successful cold replacement. Distinguish caller cancellation from a launch timeout. A rejected or timed-out launch must fall back to a cold boot. |
+| [Repeated wake from zero](../cmd/scaletozero/wake_vm_test.go) | Confirm a new identity and complete object transfer on each cold boot and restore. Check that the template size remains constant. [Cold VM lifecycle tests](../cmd/scaletozero/vm_test.go) separately verify release of extra TCP forwards. |
+| [Clones and live migration](../cmd/scaletozero/snapshot_vm_test.go) | Restore two workers from the same image. Block one GET, complete the other, resize only the blocked VM and move it to a second node daemon. Require the original attempt, no replay and cleanup of the VM socket directories on both hosts. |
+| [Failed restore or placement](../internal/vmruntime/template_live_test.go) | Block an incoming stream, disconnect the NIC and verify timely cancellation, release of scratch space and a successful cold replacement. Check that [placement failures](../internal/vmruntime/placement_test.go) preserve the template unless all boot hosts reject its specification. |
 | [Image transfers](../internal/vm/snapshot/image_test.go) | Exercise independent concurrent readers, short reads and cancellation while a receiver is blocked. |
 | [Template activation](../internal/vm/guest/activation_test.go) | Check clock updates with a stub, concurrent activation and retry after a lost reply. The [supervisor](../internal/supervisor/template_test.go) refuses work before binding and rejects a second identity. |
 | [Pressure during a job](../cmd/scaletozero/pressure_test.go) | Verify CPU 2 → 1 → 2 → 1, memory 512 → 480 → 448 MiB, migration, fast recovery to 512 MiB and a stable hold under memory load. Check the adjustment count, unchanged attempt, zero OOM kills, one result per task, standby and port cleanup. |
