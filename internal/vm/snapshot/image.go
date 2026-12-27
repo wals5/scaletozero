@@ -81,33 +81,62 @@ func (i *Image) Capture(ctx context.Context, vm node.Machine, c *qmp.Client) err
 	return nil
 }
 
-func (i *Image) Restore(ctx context.Context, vm node.Machine, c *qmp.Client) error {
+// RestoreTiming uses the controller's monotonic clock. Incoming includes
+// QEMU's initial handshake. Load ends at a confirmed, paused destination.
+type RestoreTiming struct {
+	IncomingUS int64 `json:"incoming_us"`
+	LoadUS     int64 `json:"load_us"`
+	ResumeUS   int64 `json:"resume_us"`
+	TotalUS    int64 `json:"total_us"`
+}
+
+func (i *Image) Restore(ctx context.Context, vm node.Machine, c *qmp.Client) (*RestoreTiming, error) {
 	if i.size == 0 {
-		return errors.New("no completed VM snapshot")
+		return nil, errors.New("no completed VM snapshot")
 	}
+	start := time.Now()
 	if err := c.Incoming(ctx, vm.URI(node.Receive)); err != nil {
-		return err
+		return nil, err
 	}
 	stream, err := vm.Dial(ctx, node.Receive)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer stream.Close()
+	connected := time.Now()
 	if err := i.send(ctx, stream); err != nil {
-		return err
+		return nil, err
 	}
 	if err := wait(ctx, c, "paused"); err != nil {
-		return err
+		return nil, err
 	}
-	return resume(ctx, c)
+	loaded := time.Now()
+	if err := resume(ctx, c); err != nil {
+		return nil, err
+	}
+	total := time.Since(start).Microseconds()
+	incoming := connected.Sub(start).Microseconds()
+	paused := loaded.Sub(start).Microseconds()
+	return &RestoreTiming{
+		IncomingUS: incoming, LoadUS: paused - incoming,
+		ResumeUS: total - paused, TotalUS: total,
+	}, nil
 }
 
 func (i *Image) send(ctx context.Context, stream net.Conn) error {
 	stop := context.AfterFunc(ctx, func() { stream.Close() })
 	defer stop()
-	// Do not close the tunnel until the incoming side has consumed the
-	// stream. Remote nodes relay both directions over a single connection.
-	n, err := io.Copy(stream, io.NewSectionReader(i.file, 0, i.size))
+	// Local QEMU can use sendfile. Reopen the anonymous file for a private
+	// offset per clone (dup would share it). Keep the bounded reader for
+	// tunnels and hosts without procfs. Never retry a partially sent stream.
+	var src io.Reader = io.NewSectionReader(i.file, 0, i.size)
+	if _, local := stream.(*net.UnixConn); local {
+		if f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", i.file.Fd())); err == nil {
+			defer f.Close()
+			src = f
+		}
+	}
+	n, err := io.Copy(stream, src)
 	if err != nil {
 		return fmt.Errorf("restore VM state: %w", err)
 	}

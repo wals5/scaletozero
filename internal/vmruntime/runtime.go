@@ -67,6 +67,9 @@ type machine struct {
 	host            string
 	startup         string
 	snapshotBytes   int64
+	created         time.Time
+	timing          StartupTiming
+	lastMigration   *MigrationTiming
 	cancelBoot      context.CancelFunc
 	operation       string
 	standby         bool
@@ -164,10 +167,12 @@ func (r *Runtime) Create(parent context.Context, id string) (runtime.Instance, e
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	cfg := r.config
+	started := time.Now()
 	gw, err := network.Open(ctx, cfg.QEMU, cfg.Ports)
 	if err != nil {
 		return runtime.Instance{}, err
 	}
+	gateway := time.Now()
 	uid := protocol.NewID()
 	spec := node.Spec{ID: id, UID: uid, CPUs: cfg.CPUs, MemoryMiB: cfg.MemoryMiB,
 		MAC:   fmt.Sprintf("02:%s:%s:%s:%s:%s", uid[:2], uid[2:4], uid[4:6], uid[6:8], uid[8:10]),
@@ -198,7 +203,8 @@ func (r *Runtime) Create(parent context.Context, id string) (runtime.Instance, e
 	i := runtime.Instance{ID: id, UID: uid, URL: "http://" + gw.Address(network.Control)}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	m := &machine{instance: i, spec: spec, gw: gw, host: host, running: vm, startup: startup}
+	m := &machine{instance: i, spec: spec, gw: gw, host: host, running: vm, startup: startup, created: started,
+		timing: StartupTiming{GatewayUS: gateway.Sub(started).Microseconds(), LaunchUS: time.Since(gateway).Microseconds()}}
 	r.vms[id] = m
 	r.prepareLocked(m)
 	if cfg.Pressure != nil {
@@ -279,20 +285,38 @@ func (r *Runtime) List(ctx context.Context) ([]runtime.Instance, error) {
 	return out, ctx.Err()
 }
 
+// StartupTiming reports sequential phases in microseconds. PreparedUS and
+// FirstDispatchUS are cumulative from gateway creation. Only template launches
+// pass through the activation fence. A cold guest is probed by the pool.
+type StartupTiming struct {
+	GatewayUS       int64                  `json:"gateway_us"`
+	LaunchUS        int64                  `json:"launch_us"`
+	BootReadyUS     int64                  `json:"boot_ready_us,omitempty"`
+	CaptureUS       int64                  `json:"capture_us,omitempty"`
+	Restore         snapshot.RestoreTiming `json:"restore,omitzero"`
+	ActivateUS      int64                  `json:"activate_us,omitempty"`
+	ReadyCheckUS    int64                  `json:"ready_check_us,omitempty"`
+	CapacityUS      int64                  `json:"capacity_us,omitempty"`
+	PreparedUS      int64                  `json:"prepared_us,omitempty"`
+	FirstDispatchUS int64                  `json:"first_dispatch_us,omitempty"`
+}
+
 type Info struct {
-	Startup       string          `json:"startup"`
-	SnapshotBytes int64           `json:"snapshot_bytes,omitempty"`
-	ID            string          `json:"id"`
-	UID           string          `json:"uid"`
-	Host          string          `json:"host"`
-	Pressure      *PressureStatus `json:"pressure,omitempty"`
-	Operation     string          `json:"operation,omitempty"`
-	Standby       bool            `json:"standby"`
-	Retiring      bool            `json:"retiring,omitempty"`
-	Exited        bool            `json:"exited"`
-	MaxCPUs       int             `json:"max_cpus"`
-	MaxMemoryMiB  int64           `json:"max_memory_mib"`
-	Forwards      map[int]string  `json:"forwards,omitempty"`
+	Timing        StartupTiming    `json:"timing"`
+	Startup       string           `json:"startup"`
+	LastMigration *MigrationTiming `json:"last_migration,omitempty"`
+	SnapshotBytes int64            `json:"snapshot_bytes,omitempty"`
+	ID            string           `json:"id"`
+	UID           string           `json:"uid"`
+	Host          string           `json:"host"`
+	Pressure      *PressureStatus  `json:"pressure,omitempty"`
+	Operation     string           `json:"operation,omitempty"`
+	Standby       bool             `json:"standby"`
+	Retiring      bool             `json:"retiring,omitempty"`
+	Exited        bool             `json:"exited"`
+	MaxCPUs       int              `json:"max_cpus"`
+	MaxMemoryMiB  int64            `json:"max_memory_mib"`
+	Forwards      map[int]string   `json:"forwards,omitempty"`
 }
 
 func (r *Runtime) Inventory() []Info {
@@ -301,8 +325,16 @@ func (r *Runtime) Inventory() []Info {
 	out := make([]Info, 0, len(r.vms))
 	for _, m := range r.vms {
 		i := m.current()
-		info := Info{ID: i.ID, UID: i.UID, Host: m.host, Startup: m.startup, SnapshotBytes: m.snapshotBytes, Operation: m.operation, Standby: i.Standby, Retiring: i.Retire, Exited: i.Exited,
+		info := Info{Timing: m.timing, ID: i.ID, UID: i.UID, Host: m.host, Startup: m.startup, SnapshotBytes: m.snapshotBytes, Operation: m.operation, Standby: i.Standby, Retiring: i.Retire, Exited: i.Exited,
 			MaxCPUs: m.spec.CPUs, MaxMemoryMiB: m.spec.MemoryMiB, Forwards: map[int]string{}}
+		if m.lastMigration != nil {
+			migration := *m.lastMigration
+			if migration.QMPDowntimeMS != nil {
+				ms := *migration.QMPDowntimeMS
+				migration.QMPDowntimeMS = &ms
+			}
+			info.LastMigration = &migration
+		}
 		if m.auto != nil {
 			stats := m.auto.stats
 			if stats.State != "unavailable" {
@@ -501,6 +533,10 @@ func (r *Runtime) BeginDispatch(instance runtime.Instance) (func(), bool) {
 	i := m.current()
 	if i.Exited || i.Retire || i.Maintenance || i.Standby || i.Reduced {
 		return nil, false
+	}
+	// A dispatch reservation precedes assignment. The request may still cancel.
+	if m.timing.FirstDispatchUS == 0 && !m.created.IsZero() {
+		m.timing.FirstDispatchUS = time.Since(m.created).Microseconds()
 	}
 	m.requests++
 	m.dispatchVersion++

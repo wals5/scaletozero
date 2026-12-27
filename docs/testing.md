@@ -19,6 +19,7 @@
 | `make vm-test` | x86-64 Linux, kernel build tools, QEMU with libslirp and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, scale-to-zero, template capture and restore, warm capacity, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
 | `make oci-test` | VM tools, Docker, system Python 3 and ldd | Build an offline amd64 image, export it, verify Python and S3 jobs plus a live HTTP service across two wakes |
 | `make vm-bench` | Same VM tools as above | Five cold boots and five snapshot restores from zero, plus a separate warm-pool run |
+| `make vm-migration-bench` | Same VM tools as above | Seven live moves with a single HTTP response. Compare the largest application message gap with source downtime and total move time. |
 | `make kind` | Go, Docker, Python 3, ldd, kind 0.27, kubectl 1.31, jq, GNU timeout, OpenSSL and curl with AWS SigV4 | A control plane, two workers, scheduler, kubelet, PVC recovery, Pod eviction, MinIO and two HTTP service wakes |
 
 The [Linux CI workflow](../.github/workflows/test.yml) shows how to download and verify envtest. It runs the local, API server and container checks. The [kind workflow](../.github/workflows/kind.yml) runs the cluster lifecycle separately. The default Docker build expects the system trust bundle at `/etc/ssl/certs/ca-certificates.crt`. Override `CA_BUNDLE` if needed.
@@ -92,6 +93,8 @@ Additional scenarios kill a running engine and require a second attempt on a rep
 - **First GET** starts immediately before `POST /v1/jobs` and ends when the local S3-compatible fixture receives the engine's first object read through the VM gateway. This includes enqueueing, VM provisioning, activation, admission and the start of useful work.
 - **Success** uses the same start time and ends when the job API reports the committed result, polled at 1 ms intervals after the read. The test requires one attempt, one GET and one conditional PUT of `TEST` for the four-byte input `test`. It checks the result key, a fresh worker ID and UID, the startup path and the guest's CPU and memory. Shutdown time is excluded.
 
+The benchmark also logs [startup phases](vm.md#startup-timing) in microseconds, checks that template capture and restore are reported on the correct path and verifies that dispatch follows activation. For a complete SQL request including the object scan, see the [DuckDB and Spark measurements](engines/analytics.md#vm-time-to-first-result).
+
 ### Reproduce
 
 Use the [VM prerequisites](vm.md#build-the-guest) on an x86-64 Linux host. `make vm-test` runs a single functional trial per mode by default. The benchmark below runs without coverage or the race detector. Each run reports its setup time, individual trials, medians, image size and a separate warm-pool observation.
@@ -106,20 +109,71 @@ STZ_TEST_ACCEL=kvm make vm-bench  # requires a compatible host with /dev/kvm
 
 On one shared Linux host with an AMD EPYC 9V74 and a four-core CPU quota, we ran QEMU 10.0.13 with single-threaded TCG software emulation, Linux 6.12.60 in the guest and Go 1.24.3. Both groups used the same local VM runtime, initramfs, `compute_ctl` and `object-worker`. Each guest had 2 vCPUs and 512 MiB RAM. We allowed one worker, one slot, a 1 s reconciliation interval and a 1.5 s idle timeout. Standby, active resizing and the warm reserve were off. We ran the cold group first and the snapshot group second, allowing normal host page caching.
 
-**Times in milliseconds.** The snapshot reduced median submission-to-read time by 80.6% in this run. Results depend on host load, acceleration, engine initialization, memory contents and storage throughput. These small samples do not predict KVM or multi-host latency.
+**Times in milliseconds.** Median time to first GET fell by 79.6% in this run. Other tests shared the host during part of the cold group. These small samples cannot predict KVM or multi-host latency.
 
 | Trial | Cold GET | Snapshot GET | Cold success | Snapshot success |
 | --- | ---: | ---: | ---: | ---: |
-| 1 | 8452.84 | 1655.90 | 8832.48 | 1738.13 |
-| 2 | 10736.01 | 1951.69 | 11393.55 | 2192.62 |
-| 3 | 10487.99 | 1833.08 | 10619.06 | 2208.85 |
-| 4 | 10077.61 | 2043.98 | 10251.09 | 2159.56 |
-| 5 | 7274.32 | 2077.36 | 7432.30 | 2185.14 |
-| **Median** | 10077.61 | 1951.69 | 10251.09 | 2185.14 |
+| 1 | 4259.35 | 1390.54 | 4347.10 | 1476.34 |
+| 2 | 4833.51 | 990.80 | 4900.96 | 1064.83 |
+| 3 | 3944.72 | 769.80 | 4037.07 | 821.55 |
+| 4 | 3792.15 | 789.07 | 3886.53 | 838.66 |
+| 5 | 3936.98 | 805.89 | 3986.27 | 864.94 |
+| **Median** | 3944.72 | 805.89 | 4037.07 | 864.94 |
 
-**First use.** The excluded cold setup job took 10565.74 ms to first GET and 11133.86 ms to success. The first snapshot-enabled job built a 67,767,476-byte template and took 11424.68 ms to first GET and 11684.04 ms to success. Both setup jobs include host startup effects. The two single observations cannot isolate the cost of capturing a template. The template lives until controller shutdown or a template failure.
+**Snapshot stages.** The median VM state restore took 90.57 ms. From gateway creation, the worker passed all checks in 658.89 ms and received its first dispatch reservation in 686.55 ms (medians). These milestones overlap.
 
-**Warm reserve.** With one VM already ready, a separate submission reached its first GET in 313.56 ms (one sample). This keeps idle compute allocated. The test sets the periodic interval to one minute, blocks the first read, verifies replacement capacity within the two-worker limit, then releases the job and checks that the pool returns to one VM and closes the surplus forward.
+**First use.** The excluded cold setup job took 3201.72 ms to first GET and 3265.82 ms to success. The first snapshot-enabled job built a 67,808,352-byte template and took 3729.23 ms to first GET and 3790.63 ms to success. Both setup jobs include host startup effects. The two single observations cannot isolate the cost of capturing a template. The template lives until controller shutdown or a template failure.
+
+**Warm reserve.** With one VM already ready, a separate submission reached its first GET in 97.85 ms (one sample). This keeps idle compute allocated. The test sets the periodic interval to one minute, blocks the first read, verifies replacement capacity within the two-worker limit, then releases the job and checks that the pool returns to one VM and closes the surplus forward.
+
+## Live migration latency
+
+The [migration benchmark](../cmd/scaletozero/migration_vm_test.go) opens one streaming HTTP response through the public service endpoint. The guest flushes a numbered message every 10 ms. Before each move the client records the largest gap over 100 intervals. It then measures the largest interval spanning the migration API call, including the first complete interval after the response. All gaps use the receiving client's monotonic clock. The test verifies consecutive messages through the final count, a single invocation, an unchanged VM UID, alternating hosts and eventual scale-to-zero.
+
+```bash
+make vm-migration-bench
+STZ_MIGRATION_TRIALS=10 make vm-migration-bench
+STZ_TEST_ACCEL=kvm make vm-migration-bench
+```
+
+By default two independent node daemons run on one machine with TCG. The KVM variant requires a host with access to `/dev/kvm`. For two physical hosts, build with `make build vm-kernel vm-test-initrd`, then [register the hosts](vm.md#register-two-migration-hosts) as `a` (initial) and `b`. Start both daemons with the same kernel and **`--initrd=bin/vm/pressure.cpio.gz`**. Each daemon selects its own accelerator. Point the benchmark at that test registry. This starts and removes a real guest on the supplied hosts.
+
+```bash
+STZ_MIGRATION_HOSTS=/etc/stz/nodes.json make vm-migration-bench
+```
+
+The `client_max_gap_ms` includes the normal message period, scheduling delays, forwarding, guest execution and any TCP stalls. Compare with `baseline_max_ms` for context. QEMU reports its own `qmp_downtime_ms` during transfer. Neither number should be subtracted from the other. The controller reports [move phases](vm.md#how-forwarding-survives-a-move) in microseconds. The benchmark checks that they sum to `total_us` and requires a QEMU downtime measurement.
+
+### Observed migration timings
+
+We ran the same 2-vCPU, 512 MiB guest with QEMU 10.0.13, Linux 6.12.60 and two mTLS daemons on one shared Linux host. The host exposed neither `/dev/kvm` nor nested virtualization extensions, so these runs used single-threaded TCG. The workload was a light HTTP stream with no additional CPU or memory stress. Physical inter-host latency and high dirty-page rates remain unmeasured.
+
+We used identical kernel and guest images, stopped the other test suites and alternated builds in batches of five moves. The order was A B B A, then B A A B. A used the original migration settings with timing enabled. B used free-page reporting, a progress check at stream EOF and a 50 ms QEMU downtime target. Each batch kept one response open across all five moves. All [40 moves](measurements/migration.csv) completed without a reconnect, replay or missing message.
+
+| Measurement in ms | Original, 20 moves | Optimized, 20 moves |
+| --- | ---: | ---: |
+| Pre-move maximum gap, median | 59.7 | 78.6 |
+| **Client maximum gap during move, median** | **317.2** | **251.8** |
+| Worst client gap observed | 432.1 | 776.3 |
+| Source downtime reported by QEMU, median | 56 | 13 |
+| Prepare destination, median | 102.8 | 112.2 |
+| Transfer and verify VM state, median | 556.2 | 695.7 |
+| Switch forwarding, median | 0.06 | 0.10 |
+| Resume destination, median | 10.3 | 12.3 |
+| Reap source, median | 6.7 | 8.2 |
+| **Controller total, median** | **710.7** | **829.9** |
+
+The median client gap fell by 65 ms while the median move took 119 ms longer. The worst gap increased. In that trial QEMU reported just 14 ms of source downtime. The benchmark cannot isolate guest execution, host scheduling and TCP delays within that gap. A 50 ms target offers no bound on application latency. Each row is computed independently.
+
+### Optimization checks
+
+| Change | What the review checked |
+| --- | --- |
+| Back off probes during slow engine initialization | Probe immediately, then increase the delay only when the supervisor reports `starting`. Keep the 500 ms ceiling, exit detection and the configured startup deadline. |
+| Report free guest pages to QEMU | An intermediate DuckDB template shrank from 285.5 MB to 261.2 MB. Both ends retain identical devices, including automatic balloon deflation under memory pressure. |
+| Stream local images with independent file offsets | In six alternating 256 MiB Unix socket copies per method, median transfer time fell from 107.4 to 53.6 ms. This measures the copy alone. Tests cover concurrent clones, cancellation and truncation on both paths. |
+| Check migration when the state stream ends | A five-move trial still had a 318 ms median client gap. EOF can indicate failure. Keep periodic checks and require both QEMU states before committing the NIC switch. |
+| Target 50 ms for the final stop-and-copy | Compare both downtime and client gaps with the original settings, including the extra time spent in pre-copy. The target applies only to live migration. |
 
 ## VM lifecycle
 

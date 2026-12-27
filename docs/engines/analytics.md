@@ -120,13 +120,37 @@ The timer starts when the client issues `GET /query` against an empty pool and s
 
 Each trial starts with a live controller, a stable proxy URL and zero VMs. The fixture changes the CSV before each request. The test checks one fresh object read, the new totals, a new VM UID and the actual startup mode. A cold fallback fails the restore test. Each cold launch must return a new initialization marker. Restores must reuse the marker and template size from the first request.
 
-| Engine | Cold trials (s) | Cold median (s) | First request with capture (s) | Restore trials (s) | Restore median (s) | Cold / restored |
-| --- | --- | ---: | ---: | --- | ---: | ---: |
-| DuckDB 1.4.3 | 59.779, 38.205, 43.342 | 43.342 | 60.928 | 2.724, 3.955, 2.858 | 2.858 | 15.17× |
-| Spark 4.0.1, `local[2]` | 458.603, 448.343 | 453.473 | 569.185 | 99.701, 67.616 | 83.658 | 5.42× |
+The benchmark prints per-trial and median `phases_ms`. The controller measures [VM phases](../vm.md#startup-timing) with its own monotonic clock. The client and the fixture share a second monotonic clock. They record when the fixture receives the object GET and when the client has read the full response. The guest clock can change on restore and is never used to compare these events.
 
-The first snapshot-enabled request returned an east total of 12. Subsequent restores returned 13 and 14 for both engines, then 15 for DuckDB. West stayed at 8. The controller retained 285,610,001 bytes for DuckDB and 1,798,857,095 bytes for Spark at zero workers. Spark still pays for restoring the guest and executing the first CSV scan, grouping and sort in the resumed JVM.
+| Engine | Cold results (s) | First result with capture (s) | Restored results (s) | Restored median (s) |
+| --- | --- | ---: | --- | ---: |
+| DuckDB 1.4.3 | 36.211, 31.258, 30.328 | 30.715 | 2.486, 2.061, 2.319 | 2.319 |
+| Spark 4.0.1, `local[2]` | 274.173 | 296.399 | 56.332, 47.830, 43.740 | 47.830 |
 
-**Test environment.** Both modes used the same packed guest per engine, Linux 6.12.60, Python 3.12, boto3 1.42.20 and QEMU 10.0.13 with single-threaded TCG. Spark used OpenJDK 21. The local S3 fixture served a three-row CSV over the VM gateway. The host had a four-core quota and no accessible KVM device. The Spark groups ran concurrently on separate CPU sets. Other tests shared the host. These small samples show the behavior under emulation. They cannot predict KVM latency, production storage costs or tail latency.
+**One-time costs.** On the first snapshot-enabled request, the wait for the unassigned guest and engine to become ready took 27.45 s for DuckDB and 230.68 s for Spark. Freezing, capturing and resuming took another 1.91 s and 10.89 s respectively. The controller retained 257,853,981 bytes for DuckDB and 1,254,622,359 bytes for Spark at zero VMs. Each restored query reused this initialized state while the east total changed from 12 at capture to 13, 14 and 15.
+
+**Restored requests, in milliseconds.** Each cell is the median of three [individual samples](../measurements/analytics.csv) for that measurement. A cumulative time already includes earlier phases. Independent medians need not add up to the median of the total.
+
+| Measurement | DuckDB | Spark |
+| --- | ---: | ---: |
+| Open gateway | 63.9 | 113.9 |
+| Launch paused VM and attach network | 42.8 | 96.2 |
+| Enable incoming migration and connect | 28.2 | 40.2 |
+| Load VM state through confirmed pause | 163.8 | 1,152.6 |
+| Resume through confirmed running | 6.8 | 4.1 |
+| **VM state restore, previous three phases** | **188.7** | **1,222.1** |
+| Activate worker identity and clock | 407.4 | 484.0 |
+| Verify engine readiness | 234.8 | 247.2 |
+| Check CPU and memory | 63.8 | 74.8 |
+| Gateway start to verified worker | 1,079.3 | 2,270.3 |
+| Gateway start to first dispatch reservation | 1,116.2 | 2,342.3 |
+| Client request to object GET | 1,412.9 | 3,038.5 |
+| Object GET to complete client response | 741.2 | 45,036.5 |
+
+Spark spent most of the restored request after the object GET. This interval includes the download, CSV processing, aggregation, sort and HTTP response. A faster VM restore alone has little effect on that part of the request.
+
+**Restore comparison.** Earlier trials with the same guest images, before free-page reporting and local file streaming, took 409 ms for DuckDB (five restores) and 1,836 ms for Spark (two restores) to return QEMU to `running`. Template sizes were 285,491,156 and 1,800,131,000 bytes respectively. The optimized path reduced the stored state by about 10% and 30%. The runs had different host contention. Use the phase measurements to locate costs on your own host.
+
+**Test environment.** Both modes used the same packed guest per engine, Linux 6.12.60, Python 3.12, boto3 1.42.20 and QEMU 10.0.13 with single-threaded TCG. Spark used OpenJDK 21. The local S3 fixture served a three-row CSV over the VM gateway. The shared Linux host had a four-core quota and no accessible KVM device. The Spark groups ran concurrently on separate CPU sets. Other tests shared the host. These samples include only one cold Spark run. They cannot predict KVM latency, production storage costs or tail latency.
 
 The script runs modes sequentially by default. Select `--mode cold` or `--mode snapshot` for an independent run. Use `STZ_TEST_ACCEL=kvm` on a host with KVM access or `STZ_TEST_QEMU` for a specific QEMU binary.

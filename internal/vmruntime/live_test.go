@@ -133,7 +133,7 @@ func TestLiveMigration(t *testing.T) {
 	if err == nil || !fault.triggered.Load() || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("failed to exercise pre-copy rollback: %v", err)
 	}
-	if got := r.Inventory()[0]; got.Host != "a" || got.Operation != "" || got.Exited {
+	if got := r.Inventory()[0]; got.Host != "a" || got.Operation != "" || got.Exited || got.LastMigration != nil {
 		t.Fatal(got)
 	}
 	if err := probe.check(); err != nil {

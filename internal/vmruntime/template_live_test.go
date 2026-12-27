@@ -105,6 +105,9 @@ func TestSnapshotLinkLossAndColdFallback(t *testing.T) {
 	if err := poll(quick, func() (bool, error) { vm := r.Inventory()[0]; return vm.Exited && vm.Operation == "", nil }); err != nil {
 		t.Fatal("restore pinned capacity", err)
 	}
+	if timing := r.Inventory()[0].Timing; timing.Restore.TotalUS != 0 || timing.PreparedUS != 0 || timing.FirstDispatchUS != 0 {
+		t.Fatal("published an incomplete restore", timing)
+	}
 	if r.template.image != nil || !r.template.disabled {
 		t.Fatal("disabled template still holds disk space")
 	}

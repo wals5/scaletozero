@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
@@ -171,5 +172,41 @@ func TestRejectedOutputAndInvalidInputs(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/work", strings.NewReader("{}")))
 	if w.Code != 400 || work(t.Context(), h).Code != 502 {
 		t.Fatal("expected invalid task and failed PUT")
+	}
+}
+
+func TestTicks(t *testing.T) {
+	var finish atomic.Bool
+	var attempt atomic.Value
+	h := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		attempt.Store(r.URL.Query().Get("attempt"))
+		json.NewEncoder(w).Encode(target{Done: finish.Load()})
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	defer finish.Store(true)
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(srv.URL + "/ticks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	lines := bufio.NewScanner(resp.Body)
+	for n := 0; ; n++ {
+		if n == 3 {
+			finish.Store(true)
+		}
+		if !lines.Scan() {
+			t.Fatal("missing final heartbeat count", lines.Err())
+		}
+		if n >= 3 && lines.Text() == "end "+strconv.Itoa(n) {
+			break
+		}
+		if lines.Text() != strconv.Itoa(n) {
+			t.Fatalf("expected heartbeat %d, got %q", n, lines.Text())
+		}
+	}
+	if id := resp.Header.Get("X-Stream-ID"); id == "" || attempt.Load() != id || lines.Scan() || lines.Err() != nil {
+		t.Fatal("invalid stream", id, attempt.Load(), lines.Err())
 	}
 }

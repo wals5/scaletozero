@@ -157,7 +157,8 @@ func leaseRelay(t *testing.T, endpoint string) (string, func()) {
 			if len(streams) == 0 {
 				first <- client
 			}
-			streams = append(streams, bridge(client, server))
+			_, stop := bridge(client, server)
+			streams = append(streams, stop)
 		}
 	}()
 	t.Cleanup(func() { ln.Close(); <-stopped })

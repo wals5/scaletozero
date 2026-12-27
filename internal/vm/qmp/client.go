@@ -20,9 +20,10 @@ type Client struct {
 func New(dial func(context.Context) (net.Conn, error)) *Client { return &Client{dial: dial} }
 
 type result struct {
-	Status    string `json:"status"`
-	Actual    *int64 `json:"actual"`
-	ErrorDesc string `json:"error-desc"`
+	Status     string `json:"status"`
+	Actual     *int64 `json:"actual"`
+	ErrorDesc  string `json:"error-desc"`
+	DowntimeMS *int64 `json:"downtime"`
 }
 
 type message struct {
@@ -149,26 +150,42 @@ func (c *Client) Incoming(ctx context.Context, uri string) error {
 	return err
 }
 
+// SetDowntime sets QEMU's estimate for the final stop-and-copy phase.
+func (c *Client) SetDowntime(ctx context.Context, target time.Duration) error {
+	if target < time.Millisecond {
+		return errors.New("migration downtime must be at least one millisecond")
+	}
+	_, err := c.call(ctx, "migrate-set-parameters", map[string]any{"downtime-limit": target.Milliseconds()})
+	return err
+}
+
 func (c *Client) Migrate(ctx context.Context, uri string) error {
 	_, err := c.call(ctx, "migrate", map[string]any{"uri": uri})
 	return err
 }
 
 func (c *Client) Migration(ctx context.Context) (string, error) {
+	status, _, err := c.MigrationWithDowntime(ctx)
+	return status, err
+}
+
+// MigrationWithDowntime uses the same query as Migration. The optional
+// downtime is in milliseconds, so even a reported zero is meaningful.
+func (c *Client) MigrationWithDowntime(ctx context.Context) (string, *int64, error) {
 	r, err := c.call(ctx, "query-migrate", nil)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if r.ErrorDesc != "" {
-		return r.Status, fmt.Errorf("migration: %s", r.ErrorDesc)
+		return r.Status, nil, fmt.Errorf("migration: %s", r.ErrorDesc)
 	}
 	if r.Status == "failed" {
-		return r.Status, errors.New("migration failed")
+		return r.Status, nil, errors.New("migration failed")
 	}
 	if r.Status == "" {
-		return "none", nil
+		return "none", nil, nil
 	}
-	return r.Status, nil
+	return r.Status, r.DowntimeMS, nil
 }
 
 func (c *Client) Cancel(ctx context.Context) error {

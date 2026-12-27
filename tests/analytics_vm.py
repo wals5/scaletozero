@@ -34,6 +34,26 @@ def guest_image(engine, image_dir):
         yield image
 
 
+def phases_ms(vm, start, read, end):
+    # External events share one monotonic client clock. The controller
+    # reports durations, never timestamps from the guest's restored clock.
+    timing = vm["timing"]
+    assert start < read < end
+    assert 0 < timing["first_dispatch_us"] <= (read - start) // 1000
+    assert ("restore" in timing) == (vm["startup"] == "snapshot"), timing
+    assert ("capture_us" in timing) == (vm["startup"] == "template"), timing
+    if vm["startup"] != "cold":
+        assert 0 < timing["prepared_us"] <= timing["first_dispatch_us"], timing
+    phases = {k.removesuffix("_us"): v / 1000 for k, v in timing.items() if k.endswith("_us")}
+    if "restore" in timing:
+        restore = timing["restore"]
+        assert restore["total_us"] == sum(restore[k] for k in ("incoming_us", "load_us", "resume_us"))
+        phases.update({"restore_" + k.removesuffix("_us"): v / 1000 for k, v in restore.items()})
+    phases["to_get"] = (read - start) / 1e6
+    phases["get_to_result"] = (end - read) / 1e6
+    return phases
+
+
 def run(engine, mode, trials, store, tmp, image):
     guest_env = {
         "SALES_URI": "s3://warehouse/inputs/sales.csv",
@@ -60,7 +80,7 @@ def run(engine, mode, trials, store, tmp, image):
     store.reads = 0
     template, size = None, 0
     uids, initializations = set(), set()
-    times = []
+    times, samples = [], []
     print(f"{engine} {mode} log={tmp}/.stz/controller.log", flush=True)
     with pool(tmp, env) as (cli, status, state):
         api = state["URL"]
@@ -72,10 +92,11 @@ def run(engine, mode, trials, store, tmp, image):
             value = 10 + trial
             store.sales = f"region,units\neast,{value}\nwest,8\neast,2\n".encode()
             reads = store.reads
-            start = time.monotonic()
+            start = time.monotonic_ns()
             with urlopen(endpoint + "/query", timeout=1920) as response:
                 body = response.read()
-                elapsed = time.monotonic() - start
+                end = time.monotonic_ns()
+                elapsed = (end - start) / 1e9
                 marker = response.headers["X-Engine-Init"]
             vm, = inventory()
             assert vm["startup"] == expected, vm  # a cold fallback must fail this test
@@ -84,6 +105,8 @@ def run(engine, mode, trials, store, tmp, image):
             report = json.loads(body)
             assert report == {"engine": engine, "units": {"east": value + 2, "west": 8}}, report
             assert store.reads == reads + 1, "expected a single new object read"
+            phases = phases_ms(vm, start, store.read_at, end)
+            print(f"{engine} {expected} phases_ms={json.dumps(phases)}", flush=True)
             if mode == "cold":
                 assert marker not in initializations and not vm.get("snapshot_bytes")
                 initializations.add(marker)
@@ -96,6 +119,7 @@ def run(engine, mode, trials, store, tmp, image):
                   f"init={marker} uid={vm['uid']} result={report['units']}", flush=True)
             if trial:
                 times.append(elapsed)
+                samples.append(phases)
             cli("wait", "--zero", "--timeout", "60s")
             view = status()
             assert not inventory() and view["endpoint"] == endpoint and view["workers"] == 0
@@ -107,6 +131,8 @@ def run(engine, mode, trials, store, tmp, image):
         expected = initializations if mode == "cold" else {template}
         assert len(ready) == len(expected) and set(ready) == expected, ready
         assert store.reads == trials + int(mode == "snapshot")
+        medians = {k: round(median(s[k] for s in samples), 3) for k in samples[0]}
+        print(f"{engine} {mode} median_phases_ms={json.dumps(medians)}", flush=True)
         print(f"{engine} {mode} n={trials} median_seconds={median(times):.3f}", flush=True)
     return median(times)
 

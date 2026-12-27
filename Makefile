@@ -46,7 +46,7 @@ kind: image
 
 check: vet race e2e
 
-.PHONY: oci-test vm vm-test vm-bench vm-initrd vm-test-initrd vm-kernel
+.PHONY: oci-test vm vm-test vm-bench vm-migration-bench vm-initrd vm-test-initrd vm-kernel
 vm-kernel: bin/vm/bzImage
 
 bin/vm/bzImage: vm/guest/kernel.config vm/guest/build-kernel.sh
@@ -68,6 +68,10 @@ vm-test: vm vm-test-initrd
 STZ_WAKE_TRIALS ?= 5
 vm-bench: vm
 	STZ_WAKE_TRIALS="$(STZ_WAKE_TRIALS)" $(GO) test -count=1 -timeout=10m -v -tags=vmtest -run '^TestVM(WakeLatency|WarmPool)$$' ./cmd/scaletozero
+
+STZ_MIGRATION_TRIALS ?= 7
+vm-migration-bench: build vm-kernel vm-test-initrd
+	STZ_MIGRATION_TRIALS="$(STZ_MIGRATION_TRIALS)" $(GO) test -count=1 -timeout=10m -v -tags=vmtest -run '^TestVMMigrationLatency$$' ./cmd/scaletozero
 
 oci-test: image vm-kernel
 	python3 -B tests/oci_pack.py

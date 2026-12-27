@@ -75,6 +75,12 @@ func TestCommands(t *testing.T) {
 	if n, err := monitor(t, "query-balloon", "", `{"return":{"actual":8589934592}}`).Memory(ctx); err != nil || n != 8<<30 {
 		t.Fatalf("memory %d: %v", n, err)
 	}
+	if err := monitor(t, "migrate-set-parameters", `{"downtime-limit":50}`, ok).SetDowntime(ctx, 50*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := status.SetDowntime(ctx, time.Microsecond); err == nil {
+		t.Fatal("zero downtime budget after rounding")
+	}
 	const uri = "unix:/vm/socket"
 	const arg = `{"uri":"unix:/vm/socket"}`
 	if err := monitor(t, "migrate-incoming", arg, ok).Incoming(ctx, uri); err != nil {
@@ -101,6 +107,22 @@ func TestMigration(t *testing.T) {
 		got, err := monitor(t, "query-migrate", "", tc.reply).Migration(t.Context())
 		if got != tc.want || (err != nil) != (tc.msg != "") || (err != nil && !strings.Contains(err.Error(), tc.msg)) {
 			t.Errorf("reply %s gave %q and %v", tc.reply, got, err)
+		}
+	}
+}
+
+func TestReportedDowntime(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		want  int64 // -1 means QEMU omitted the field
+	}{
+		{`{"return":{"status":"completed","downtime":39,"total-time":3861}}`, 39},
+		{`{"return":{"status":"completed","downtime":0}}`, 0},
+		{`{"return":{"status":"completed","expected-downtime":300}}`, -1},
+	} {
+		state, ms, err := monitor(t, "query-migrate", "", tc.reply).MigrationWithDowntime(t.Context())
+		if err != nil || state != "completed" || (ms == nil) != (tc.want == -1) || ms != nil && *ms != tc.want {
+			t.Fatalf("response %s: state=%q, downtime=%v, err=%v", tc.reply, state, ms, err)
 		}
 	}
 }

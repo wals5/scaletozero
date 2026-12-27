@@ -88,8 +88,9 @@ func (l Local) args(dir string, s Spec) ([]string, error) {
 		"-qmp", "unix:" + dir + "/qmp,server=on,wait=off",
 		"-netdev", "stream,id=nic,server=on,addr.type=unix,addr.path=" + dir + "/net",
 		"-device", "virtio-net-pci,netdev=nic,mac=" + mac.String(),
-		// Let Linux return balloon pages before killing a process on OOM.
-		"-device", "virtio-balloon-pci,deflate-on-oom=on", "-device", "virtio-rng-pci",
+		// Report freed pages (including the unpacked initrd's old pages)
+		// so QEMU can discard them before it saves or transfers guest RAM.
+		"-device", "virtio-balloon-pci,deflate-on-oom=on,free-page-reporting=on", "-device", "virtio-rng-pci",
 	}
 	if s.Incoming {
 		args = append(args, "-incoming", "defer", "-S")

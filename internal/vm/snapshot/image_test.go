@@ -12,7 +12,34 @@ import (
 	"time"
 )
 
+// Exercise the local sendfile path and the tunnel's bounded reader with
+// the same concurrent clones, truncated image and blocked receiver.
 func TestPrivateImageReaders(t *testing.T) {
+	t.Run("tunnel", func(t *testing.T) { checkReaders(t, net.Pipe) })
+	t.Run("local", func(t *testing.T) {
+		ln, err := net.Listen("unix", t.TempDir()+"/q")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		checkReaders(t, func() (net.Conn, net.Conn) {
+			writer, err := net.Dial("unix", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.(*net.UnixConn).SetWriteBuffer(4096); err != nil {
+				t.Fatal(err)
+			}
+			reader, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return writer, reader
+		})
+	})
+}
+
+func checkReaders(t *testing.T, pair func() (net.Conn, net.Conn)) {
 	dir := t.TempDir()
 	i, err := New(dir)
 	if err != nil {
@@ -23,7 +50,7 @@ func TestPrivateImageReaders(t *testing.T) {
 	if err != nil || len(entries) != 0 {
 		t.Fatal("left reusable state on disk", entries, err)
 	}
-	if err := i.Restore(t.Context(), nil, nil); err == nil {
+	if timing, err := i.Restore(t.Context(), nil, nil); err == nil || timing != nil {
 		t.Fatal("accepted incomplete snapshot")
 	}
 	data := bytes.Repeat([]byte("VM image\n"), 10000)
@@ -37,7 +64,7 @@ func TestPrivateImageReaders(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for range 6 {
-		src, dst := net.Pipe()
+		src, dst := pair()
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
@@ -56,10 +83,11 @@ func TestPrivateImageReaders(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	checkBlocked(t, i, pair)
 	if err := i.file.Truncate(0); err != nil {
 		t.Fatal(err)
 	}
-	a, b := net.Pipe()
+	a, b := pair()
 	defer a.Close()
 	defer b.Close()
 	if err := i.send(t.Context(), a); !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -67,17 +95,8 @@ func TestPrivateImageReaders(t *testing.T) {
 	}
 }
 
-func TestCancelBlockedRestore(t *testing.T) {
-	i, err := New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer i.Close()
-	if _, err := i.file.Write([]byte("state")); err != nil {
-		t.Fatal(err)
-	}
-	i.size = 5
-	a, b := net.Pipe()
+func checkBlocked(t *testing.T, i *Image, pair func() (net.Conn, net.Conn)) {
+	a, b := pair()
 	defer a.Close()
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)

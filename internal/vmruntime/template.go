@@ -119,13 +119,16 @@ func (r *Runtime) prepareLocked(m *machine) {
 func (r *Runtime) prepareTemplate(parent context.Context, m *machine) error {
 	ctx, cancel := context.WithTimeout(parent, r.config.StartupTimeout)
 	defer cancel()
-	err := r.captureOrRestore(ctx, m)
+	timing := m.timing
+	err := r.captureOrRestore(ctx, m, &timing)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err != nil {
 		r.template.disabled = true
 		r.template.failure = err.Error()
 	} else {
+		timing.PreparedUS = time.Since(m.created).Microseconds()
+		m.timing = timing
 		r.template.ready = true
 		m.snapshotBytes = r.template.image.Bytes()
 	}
@@ -133,28 +136,42 @@ func (r *Runtime) prepareTemplate(parent context.Context, m *machine) error {
 	return err
 }
 
-func (r *Runtime) captureOrRestore(ctx context.Context, m *machine) error {
+func (r *Runtime) captureOrRestore(ctx context.Context, m *machine, timing *StartupTiming) error {
 	c := monitor(m.running)
 	t := r.template
+	start := time.Now()
 	if m.startup == buildTemplate {
 		unbound := m.instance
 		unbound.ID = t.id
 		if err := r.waitReady(ctx, unbound, m.gw.Done(), unassignedGuest); err != nil {
 			return fmt.Errorf("template readiness: %w", err)
 		}
+		timing.BootReadyUS = time.Since(start).Microseconds()
+		start = time.Now()
 		if err := t.image.Capture(ctx, m.running, c); err != nil {
 			return fmt.Errorf("capture: %w", err)
 		}
-	} else if err := t.image.Restore(ctx, m.running, c); err != nil {
-		return fmt.Errorf("restore: %w", err)
+		timing.CaptureUS = time.Since(start).Microseconds()
+	} else {
+		restored, err := t.image.Restore(ctx, m.running, c)
+		if err != nil {
+			return fmt.Errorf("restore: %w", err)
+		}
+		timing.Restore = *restored
 	}
+	start = time.Now()
 	if err := m.activate(ctx, t.id); err != nil {
 		return fmt.Errorf("activate: %w", err)
 	}
+	timing.ActivateUS = time.Since(start).Microseconds()
+	start = time.Now()
 	if err := r.waitReady(ctx, m.instance, m.gw.Done(), activatedGuest); err != nil {
 		return fmt.Errorf("activated worker readiness: %w", err)
 	}
+	timing.ReadyCheckUS = time.Since(start).Microseconds()
+	start = time.Now()
 	res, err := resources(ctx, m, c)
+	timing.CapacityUS = time.Since(start).Microseconds()
 	if err != nil {
 		return err
 	}
@@ -180,10 +197,13 @@ func (r *Runtime) waitReady(ctx context.Context, i runtime.Instance, exited <-ch
 		quickUntil = time.Now().Add(4 * time.Second)
 	}
 	blocked := stage == unassignedGuest
-	return poll(ctx, func() (bool, error) {
+	delay := 50 * time.Millisecond
+	for {
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-exited:
-			return false, errors.New("VM exited")
+			return errors.New("VM exited")
 		default:
 		}
 		budget := 5 * time.Second
@@ -191,20 +211,28 @@ func (r *Runtime) waitReady(ctx context.Context, i runtime.Instance, exited <-ch
 			budget = 500 * time.Millisecond
 		}
 		probe, stop := context.WithTimeout(ctx, budget)
-		defer stop()
 		s, err := r.worker.Status(probe, i)
-		if err != nil {
-			return false, nil
-		}
-		if s.Phase == protocol.Starting {
+		stop()
+		if err == nil {
+			if s.Phase != protocol.Starting {
+				if s.Phase != protocol.Ready || s.Active == nil || *s.Active != 0 || s.Admissions != 0 || s.AdmissionBlocked != blocked {
+					return errors.New("expected a pristine worker with the requested admission state")
+				}
+				return nil
+			}
+			// A reachable supervisor may spend minutes starting its engine.
+			// Match the pool's probe ceiling without delaying the first try.
 			quickUntil = time.Time{}
-			return false, nil
+			delay = min(2*delay, 500*time.Millisecond)
 		}
-		if s.Phase != protocol.Ready || s.Active == nil || *s.Active != 0 || s.Admissions != 0 || s.AdmissionBlocked != blocked {
-			return false, errors.New("expected a pristine worker with the requested admission state")
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-exited:
+			return errors.New("VM exited")
+		case <-time.After(delay):
 		}
-		return true, nil
-	})
+	}
 }
 
 func (m *machine) activate(ctx context.Context, templateID string) error {

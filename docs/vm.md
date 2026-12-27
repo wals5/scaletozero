@@ -65,6 +65,24 @@ With `stz up`, set `startup.mode: snapshot`. Set `startup.timeout` long enough f
 
 Inspect `GET /v1/template` or `stz status` for the state (`off`, `empty`, `building`, `ready`, `fallback`), image size and last template failure, even at zero workers. For individual guests, inspect `GET /v1/vms`. The `startup` field is `cold`, `template`, `snapshot` or `fallback`. The operation is `boot` during the initial cold probe and `prepare` during image preparation or restore. A successful template activation includes `snapshot_bytes`. See the [measurements and reproducer](testing.md#wake-latency).
 
+### Startup timing
+
+Each entry in `GET /v1/vms` includes a `timing` record scoped to that VM's UID. The controller measures microseconds with a monotonic clock. Read it before the worker is removed.
+
+| Field | Interval |
+| --- | --- |
+| `gateway_us`, `launch_us` | Open the gateway, then place and launch the VM and attach its NIC. |
+| `boot_ready_us`, `capture_us` | For the first template, wait for a ready unassigned engine, then freeze, save and resume it. |
+| `restore.incoming_us`, `restore.load_us`, `restore.resume_us` | For a clone, enable incoming migration and connect, load the image until QEMU confirms the VM is paused, then resume until QEMU confirms it is running. |
+| `restore.total_us` | Sum of those three restore stages. VM launch and activation are separate. |
+| `activate_us`, `ready_check_us`, `capacity_us` | Set the guest clock and worker identity, verify readiness and admission, then check CPU and RAM. |
+| `prepared_us` | Cumulative from starting the gateway through successful template or clone verification. |
+| `first_dispatch_us` | Cumulative to the first accepted dispatch reservation. This may include warm idle time. Assignment can still be cancelled. |
+
+A cold guest uses the pool's normal probes and reports gateway, launch and first dispatch times. The runtime publishes template and clone phases only after verification succeeds. The [SQL benchmark](engines/analytics.md#vm-time-to-first-result) separately measures client latency through the first complete response.
+
+Linux reports freed pages through the virtio balloon so QEMU can discard unused RAM before capture or migration. Use the same device configuration on both hosts. Local restores can stream the template to a Unix socket with `sendfile`. Each clone reopens the anonymous file with a private offset. Remote tunnels and systems without procfs use independent bounded reads.
+
 ### Warm pool
 
 Set `--vm-warm-pool=1 --max-workers=2` to keep one spare. The pool starts it even with an empty queue. A ready spare runs the configured engine with a worker identity but has no task. The dispatcher fills free slots on busy workers first. On an arrival it can take the spare immediately and start another within the hard worker limit. After demand subsides, excess workers drain back to the reserve. The limit includes booting, active and draining VMs. Full occupancy or partially filled workers can temporarily leave fewer spares than requested.
@@ -237,6 +255,12 @@ Each worker owns an isolated [userspace gateway](../internal/vm/network). An ind
 2. **Copy.** QEMU pre-copies memory while work runs. The controller relays the migration stream between authenticated endpoints. The final stop transfers remaining RAM, device and CPU state, including Linux TCP sockets.
 3. **Switch.** Wait for the source to report `postmigrate` and the destination to report `paused`. Change the forwarding destination between complete frames, fence the old NIC, resume the destination and reap the source.
 4. **Recover or release.** A failure before the switch discards the target. The controller retries lost monitor replies and verifies that the source is running. If neither QMP nor the supervisor can confirm recovery, the controller retires that guest so the queue can retry. After the switch the old source stays fenced. During scale-to-zero the guest drains, powers off and releases its node lease, gateway process, listeners and socket directories. Reusing a stale UID cannot delete a new VM.
+
+For live moves, the controller requests a 50 ms stop-and-copy target from QEMU. Heavy writes can require more pre-copy rounds or exhaust the three-minute migration timeout. The existing recovery rules apply. The end of the state stream triggers an immediate progress check. The controller still verifies both VM states before switching.
+
+`GET /v1/vms` reports `last_migration` after a successful move. The controller measures reservation and destination launch (`prepare_us`), state transfer through verification of both VMs (`transfer_us`), NIC and host switch (`switch_us`), destination resume (`resume_us`) and source teardown (`cleanup_us`). Their sum, `total_us`, ends before the deferred maintenance release and HTTP response. A failed move leaves the previous successful sample intact.
+
+When available, `qmp_downtime_ms` is the source QEMU's downtime within transfer, in **milliseconds**. The destination can still be paused at that point. Use the [continuous response benchmark](testing.md#live-migration-latency) to measure the gap a client experiences.
 
 **Continuity has limits.** A move can delay packets and trigger TCP retransmission. Timeouts shorter than the pause can break an application session. Loss of the controller, gateway, active tunnel or source host is outside the planned migration guarantee. The node lease ends on controller disconnect. Recovery uses the persistent queue and new attempts. The gateway carries workload traffic, so size its bandwidth for both object transfers and concurrent migration.
 

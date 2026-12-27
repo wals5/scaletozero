@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -55,6 +56,7 @@ func newHandler(base string, interval time.Duration) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /work", e.work)
+	mux.HandleFunc("GET /ticks", e.ticks)
 	// A streamed application response must outlive idle timeouts and VM
 	// migration. Its first and final lines identify a single invocation.
 	mux.HandleFunc("GET /query", func(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +67,33 @@ func newHandler(base string, interval time.Duration) (http.Handler, error) {
 		}
 	})
 	return mux, nil
+}
+
+// Flush numbered application messages independently of the load control
+// loop. The final count also catches a lost tail or an early EOF.
+func (e *engine) ticks(w http.ResponseWriter, r *http.Request) {
+	id := protocol.NewID()
+	w.Header().Set("X-Stream-ID", id)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.run(ctx, id) }()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	writer := http.NewResponseController(w)
+	for seq := 0; ; seq++ {
+		select {
+		case <-tick.C:
+			if _, err := fmt.Fprintln(w, seq); err != nil || writer.Flush() != nil {
+				return
+			}
+		case err := <-done:
+			if err == nil {
+				fmt.Fprintln(w, "end", seq)
+			}
+			return
+		}
+	}
 }
 
 func (e *engine) work(w http.ResponseWriter, r *http.Request) {

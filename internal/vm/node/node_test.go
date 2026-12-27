@@ -30,7 +30,7 @@ func TestLaunchArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, element := range []string{"tcg,thread=single", "-S", "-incoming", "defer", "-only-migratable", "virtio-balloon-pci,deflate-on-oom=on", "512M", "4", "name=opt/stz/config,file=" + dir + "/config"} {
+	for _, element := range []string{"tcg,thread=single", "-S", "-incoming", "defer", "-only-migratable", "virtio-balloon-pci,deflate-on-oom=on,free-page-reporting=on", "512M", "4", "name=opt/stz/config,file=" + dir + "/config"} {
 		if !slices.Contains(args, element) {
 			t.Errorf("missing %q", element)
 		}

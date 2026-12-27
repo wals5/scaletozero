@@ -19,9 +19,7 @@ import (
 	"github.com/wals5/scaletozero/internal/vmruntime"
 )
 
-// One stable URL, one unbroken response during migration, then a new VM.
-// The service speaks HTTP and never sees task descriptors.
-func TestServiceSnapshotMigration(t *testing.T) {
+func serviceStore(t *testing.T) (*atomic.Bool, *sync.Map) {
 	var finish atomic.Bool
 	var attempts sync.Map
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +28,13 @@ func TestServiceSnapshotMigration(t *testing.T) {
 	}))
 	t.Cleanup(store.Close)
 	t.Setenv("STZ_LOAD_URL", strings.Replace(store.URL, "127.0.0.1", "10.0.2.2", 1))
+	return &finish, &attempts
+}
+
+// One stable URL, one unbroken response during migration, then a new VM.
+// The service speaks HTTP and never sees task descriptors.
+func TestServiceSnapshotMigration(t *testing.T) {
+	finish, attempts := serviceStore(t)
 	pair := vmnodes.PairWithInitrd(t, "../../bin/vm/pressure.cpio.gz")
 	a := &vmController{t: t}
 	a.start("/engine", "STZ_LOAD_URL", "--vm-hosts="+pair.RegistryPath, "--adapter=service", "--endpoint=127.0.0.1:0",

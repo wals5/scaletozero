@@ -24,6 +24,7 @@ class Storage(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/warehouse/inputs/sales.csv":
             return self.send_error(404)
+        self.server.read_at = time.monotonic_ns()
         self.server.reads += 1
         data = self.server.sales
         if data is None:

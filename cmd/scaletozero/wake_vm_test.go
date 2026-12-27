@@ -37,12 +37,33 @@ func (a *vmController) measureWake(id, startup string) (vmruntime.Info, time.Dur
 	if vm.Startup != startup || vm.ID != job.Worker || vm.UID == "" || vm.Exited || read.Before(start) {
 		a.t.Fatalf("expected %s for %+v, got %+v, GET at %v", startup, job, vm, read.Sub(start))
 	}
+	timing := vm.Timing
+	restore := timing.Restore
+	if timing.GatewayUS <= 0 || timing.LaunchUS <= 0 ||
+		timing.FirstDispatchUS < timing.GatewayUS+timing.LaunchUS ||
+		timing.FirstDispatchUS > read.Sub(start).Microseconds() {
+		a.t.Fatalf("invalid launch/dispatch timing: %+v", timing)
+	}
+	if (startup == "template") != (timing.CaptureUS > 0 && timing.BootReadyUS > 0) ||
+		(startup == "snapshot") != (restore.TotalUS > 0) ||
+		restore.TotalUS != restore.IncomingUS+restore.LoadUS+restore.ResumeUS {
+		a.t.Fatalf("wrong phase for %s: %+v", startup, timing)
+	}
+	if startup != "cold" {
+		sum := timing.GatewayUS + timing.LaunchUS + timing.BootReadyUS + timing.CaptureUS +
+			restore.TotalUS + timing.ActivateUS + timing.ReadyCheckUS + timing.CapacityUS
+		if timing.PreparedUS < sum || timing.FirstDispatchUS < timing.PreparedUS ||
+			timing.ReadyCheckUS <= 0 || timing.ActivateUS <= 0 || timing.CapacityUS <= 0 {
+			a.t.Fatalf("dispatch before verified activation: %+v", timing)
+		}
+	}
+	a.t.Logf("startup=%s timing_us=%+v", startup, timing)
 	// Both compute_ctl and the guest resource agent must accept the new ID.
 	a.assertSize(vm, vmruntime.Size{CPUs: 2, MemoryMiB: 512})
 	return vm, read.Sub(start), elapsed
 }
 
-func medianWakeMS(values []time.Duration) float64 {
+func medianMS(values []time.Duration) float64 {
 	slices.Sort(values)
 	return float64(values[(len(values)-1)/2]+values[len(values)/2]) / (2 * float64(time.Millisecond))
 }
@@ -100,7 +121,7 @@ func TestVMWakeLatency(t *testing.T) {
 				t.Fatalf("expected one GET and PUT per job including prime, got %d GETs and %d PUTs", got, writes)
 			}
 			t.Logf("startup=%s n=%d snapshot_bytes=%d median_submit_to_get_ms=%.2f median_submit_to_success_ms=%.2f",
-				mode, trials, imageBytes, medianWakeMS(reads), medianWakeMS(completions))
+				mode, trials, imageBytes, medianMS(reads), medianMS(completions))
 		})
 	}
 }

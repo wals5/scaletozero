@@ -111,3 +111,37 @@ func TestPlacementOrderAndBudget(t *testing.T) {
 		t.Fatal(calls, err)
 	}
 }
+
+func TestTimingBelongsToOneWorker(t *testing.T) {
+	r, m := testMachine()
+	m.created = time.Now().Add(-time.Second)
+	m.operation = "prepare"
+	if _, ok := r.BeginDispatch(m.instance); ok || r.Inventory()[0].Timing.FirstDispatchUS != 0 {
+		t.Fatal("a rejected reservation must not start the first dispatch clock")
+	}
+	m.operation = ""
+	finish, ok := r.BeginDispatch(m.instance)
+	if !ok {
+		t.Fatal("first reservation rejected")
+	}
+	finish()
+	first := r.Inventory()[0].Timing.FirstDispatchUS
+	if first < 1_000_000 {
+		t.Fatal("missing startup time", first)
+	}
+	m.created = time.Now().Add(-time.Minute)
+	ms := int64(13)
+	m.lastMigration = &MigrationTiming{TotalUS: 40_000, QMPDowntimeMS: &ms}
+	finish, ok = r.BeginDispatch(m.instance)
+	if !ok {
+		t.Fatal("second reservation rejected")
+	}
+	finish()
+	sample := r.Inventory()[0]
+	sample.LastMigration.TotalUS = 0
+	*sample.LastMigration.QMPDowntimeMS = 0
+	got := r.Inventory()[0]
+	if got.Timing.FirstDispatchUS != first || got.LastMigration.TotalUS != 40_000 || *got.LastMigration.QMPDowntimeMS != 13 {
+		t.Fatal("a later request or inventory reader modified the recorded timings", got)
+	}
+}

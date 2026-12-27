@@ -6,7 +6,7 @@
 
 [![The built-in proxy leases a live HTTP slot. The job API queues durable attempts. Both wake the same kind of worker pool. The supervisor launches the engine and tracks activity. Workers access storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits one result and the controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
 
-[Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md)
+[Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [Migration pause](docs/testing.md#live-migration-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md)
 
 ## What sets it apart
 
@@ -139,12 +139,14 @@ Use `make vm` to build the controller, node daemon, minimal x86-64 Linux kernel 
 
 **Time from zero VMs to the first complete SQL result.** The [DuckDB and Spark services](docs/engines/analytics.md#run-in-a-vm) open a database or session and execute `SELECT 1` before answering the readiness probe. The first request waits while the controller captures this state, then queries the current object. After idle shutdown, a new VM resumes the same initialized engine and reads the object again. Restarting the controller discards the template.
 
-| Engine inside QEMU | Cold median | First request including capture | Restored median | Cold / restored |
+| Engine inside QEMU | Cold first result | VM state restore | Restored worker ready | Restored first result |
 | --- | ---: | ---: | ---: | ---: |
-| DuckDB 1.4.3 | 43.34 s | 60.93 s | **2.86 s** | 15.17× |
-| Spark 4.0.1, `local[2]` | 453.47 s | 569.19 s | **83.66 s** | 5.42× |
+| DuckDB 1.4.3 | 31.26 s | **189 ms** | 1.08 s | **2.32 s** |
+| Spark 4.0.1, `local[2]` | 274.17 s | **1.22 s** | 2.27 s | **47.83 s** |
 
-These [small-sample measurements](docs/engines/analytics.md#vm-time-to-first-result) used QEMU TCG software emulation on a shared host and a three-row CSV served by a local S3 fixture. DuckDB ran three trials per mode and Spark ran two. Run `make analytics-vm-test` to measure your host. The separate [object-worker benchmark](docs/testing.md#wake-latency) times the first object read.
+VM state restore runs from enabling incoming migration through QEMU reporting `running`. Worker readiness also includes gateway and VM launch, activation and resource checks. The first result includes the object read and query. These times overlap. Spark spent about 45 s after the object GET on the restored path.
+
+The [phase breakdown and first capture cost](docs/engines/analytics.md#vm-time-to-first-result) come from QEMU TCG software emulation on a shared host with a three-row CSV in a local S3 fixture. Values are medians of three runs except for one cold Spark run. Use `make analytics-vm-test` to measure your host. [VM timing fields](docs/vm.md#startup-timing) work with any engine.
 
 For long-running jobs, add the following flags before the engine command to enable [active VM resizing](docs/vm.md#active-vm-resizing). A worker starts at its ceiling. These settings let it shrink from 4 CPUs and 2 GiB to a floor of 1 CPU and 1 GiB when the workload permits.
 
@@ -158,6 +160,8 @@ Choose the floor for the engine's working set and possible bursts. To adapt CPUs
 For a pool with bursts of work, enable [automatic VM standby](docs/vm.md#automatic-standby) with `--vm-standby-after=15s --vm-idle-cpus=1 --vm-idle-memory-mib=384 --idle-timeout=1m`. At the default ceiling the guest goes from **2 CPUs / 512 MiB → 1 CPU / 384 MiB → zero**. A task arriving during standby restores the same VM before dispatch.
 
 With two VM hosts, `POST /v1/vms/{id}/migrate` moves a running guest. `POST /v1/vms/{id}/resize` adjusts online vCPUs and effective memory. Both operations require the worker UID from `GET /v1/vms`. The manual resize API requires an idle guest to reduce memory. Only the active policy can reclaim memory during work, with a fresh reserve check at each step.
+
+**Measure the pause with `make vm-migration-bench`.** In [20 optimized moves](docs/testing.md#live-migration-latency) between two daemons on one TCG host, the median move took **830 ms**. QEMU reported **13 ms** median source downtime. The median of the largest gaps in a continuous 10 ms HTTP stream was **252 ms**, down from 317 ms in 20 baseline moves. The worst gap rose from 432 to 776 ms. The stream stayed connected throughout each batch. KVM and two physical hosts still need separate measurements.
 
 **Test the VM lifecycle with `make vm-test`.** It drives CPU and memory pressure in a Linux guest, tests monitor loss and performs A → B → A migration with one open TCP connection and checks a concurrent object transfer. The default setup runs two separate node daemons on one Linux host using QEMU TCG. [External test hosts](docs/vm.md#verify-the-exact-connection) can use KVM. Migration can briefly delay requests. The controller and its per-worker gateway must remain reachable.
 
@@ -177,7 +181,7 @@ The management API binds to `127.0.0.1:7070` by default. Set `STZ_API_TOKEN` to 
 | `GET /v1/jobs/{id}` | Job state, attempt count, worker and attempt IDs when assigned, and the published `result` or failure reason |
 | `GET /v1/pool` | Revision, demand, workers, free slots, blocked reason, observation time and launch failures |
 | `GET /v1/template` (VM runtime) | Snapshot state, size and fallback reason, even at zero workers |
-| `GET /v1/vms` (VM runtime) | Worker UID, host, startup path, snapshot size when used, ceiling, operation, standby and optional pressure measurements |
+| `GET /v1/vms` (VM runtime) | Worker UID, host, startup path and timing, snapshot size, last completed migration, ceiling, operation, standby and optional pressure measurements |
 | `GET /healthz` | 200 when the HTTP server is running |
 
 Job IDs match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`. Submit a relative key under `inputs/` in the configured bucket. The [wire types and validation](internal/protocol) define the permitted characters. Descriptors are limited to 64 KiB. A queued job may be canceled. Otherwise jobs move from `queued` to `running` and then to `succeeded`, `failed` or back to `queued` for a retry.
