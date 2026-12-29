@@ -175,10 +175,66 @@ func TestRejectedOutputAndInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestQueryMarksEachInvocationOnce(t *testing.T) {
+	var starts, polls atomic.Int32
+	h := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("attempt") != "clone-a" {
+			t.Error("lost client identity", r.URL)
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /start":
+			starts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case "GET /load":
+			json.NewEncoder(w).Encode(target{Done: polls.Add(1)%2 == 0})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	// Replay the very same request. Two polls per invocation must produce
+	// two start records, even with identical client IDs.
+	for range 2 {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/query?attempt=clone-a", nil))
+		if w.Code != http.StatusOK || w.Body.String() != "clone-a\nclone-a\n" {
+			t.Errorf("unexpected response %d %q", w.Code, w.Body)
+		}
+	}
+	if starts.Load() != 2 || polls.Load() != 4 {
+		t.Fatalf("starts=%d polls=%d", starts.Load(), polls.Load())
+	}
+}
+
+func TestStreamRequiresRecordedStart(t *testing.T) {
+	h := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			t.Error("started polling before recording an invocation")
+			json.NewEncoder(w).Encode(target{Done: true})
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+	})
+	for _, path := range []string{"/query", "/ticks"} {
+		for suffix, want := range map[string]int{"": 400, "?attempt=duplicate": 502} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", path+suffix, nil))
+			if w.Code != want {
+				t.Errorf("GET %s%s: got %d, want %d", path, suffix, w.Code, want)
+			}
+		}
+	}
+}
+
 func TestTicks(t *testing.T) {
 	var finish atomic.Bool
+	var starts atomic.Int32
 	var attempt atomic.Value
 	h := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/start" {
+			starts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		attempt.Store(r.URL.Query().Get("attempt"))
 		json.NewEncoder(w).Encode(target{Done: finish.Load()})
 	})
@@ -186,7 +242,7 @@ func TestTicks(t *testing.T) {
 	defer srv.Close()
 	defer finish.Store(true)
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(srv.URL + "/ticks")
+	resp, err := client.Get(srv.URL + "/ticks?attempt=heartbeat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +262,7 @@ func TestTicks(t *testing.T) {
 			t.Fatalf("expected heartbeat %d, got %q", n, lines.Text())
 		}
 	}
-	if id := resp.Header.Get("X-Stream-ID"); id == "" || attempt.Load() != id || lines.Scan() || lines.Err() != nil {
+	if id := resp.Header.Get("X-Stream-ID"); id != "heartbeat" || starts.Load() != 1 || attempt.Load() != id || lines.Scan() || lines.Err() != nil {
 		t.Fatal("invalid stream", id, attempt.Load(), lines.Err())
 	}
 }

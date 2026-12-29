@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -27,7 +28,7 @@ func TestVMMigrationLatency(t *testing.T) {
 		}
 		trials = n
 	}
-	finish, attempts := serviceStore(t)
+	finish := serviceStore(t, "heartbeat")
 	registry := os.Getenv("STZ_MIGRATION_HOSTS")
 	if registry == "" {
 		registry = vmnodes.PairWithInitrd(t, "../../bin/vm/pressure.cpio.gz").RegistryPath
@@ -37,7 +38,7 @@ func TestVMMigrationLatency(t *testing.T) {
 		"--endpoint=127.0.0.1:0", "--max-workers=1")
 	var pool api.Pool
 	a.request("pool", "", 200, &pool)
-	req, err := http.NewRequestWithContext(a.ctx, "GET", pool.Endpoint+"/ticks", nil)
+	req, err := http.NewRequestWithContext(a.ctx, "GET", pool.Endpoint+"/ticks?attempt=heartbeat", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,8 +48,12 @@ func TestVMMigrationLatency(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	id := resp.Header.Get("X-Stream-ID")
-	if resp.StatusCode != 200 || id == "" {
-		t.Fatal(resp.Status, id)
+	if resp.StatusCode != http.StatusOK {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		t.Fatalf("heartbeat request: %s %q (%v)", resp.Status, body, err)
+	}
+	if id != "heartbeat" {
+		t.Fatal("unexpected stream ID", id)
 	}
 	vm := a.onlyVM()
 	if vm.Host != "a" || vm.LastMigration != nil {
@@ -132,13 +137,7 @@ func TestVMMigrationLatency(t *testing.T) {
 	if lines.Text() != fmt.Sprintf("end %d", seq) || lines.Scan() || lines.Err() != nil {
 		t.Fatalf("incomplete stream at %d: %q (%v)", seq, lines.Text(), lines.Err())
 	}
-	if _, ok := attempts.LoadAndDelete(id); !ok {
-		t.Fatal("missing stream", id)
-	}
-	attempts.Range(func(k, v any) bool { t.Error("unexpected replay", k); return true })
-	for len(a.list()) != 0 {
-		time.Sleep(100 * time.Millisecond)
-	}
+	a.waitZero()
 	t.Logf("n=%d heartbeats=%d median_client_max_gap_ms=%.3f median_cutover_gap_ms=%.3f", trials, seq, medianMS(gaps), medianMS(cutovers))
 }
 

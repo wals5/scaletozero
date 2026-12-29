@@ -12,29 +12,60 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/wals5/scaletozero/internal/api"
 	"github.com/wals5/scaletozero/internal/testutil/vmnodes"
 	"github.com/wals5/scaletozero/internal/vmruntime"
 )
 
-func serviceStore(t *testing.T) (*atomic.Bool, *sync.Map) {
+func serviceStore(t *testing.T, ids ...string) *atomic.Bool {
+	t.Helper()
 	var finish atomic.Bool
-	var attempts sync.Map
+	var mu sync.Mutex
+	starts := make(map[string]int)
+	for _, id := range ids {
+		starts[id] = 0
+	}
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts.Store(r.URL.Query().Get("attempt"), true)
-		fmt.Fprintf(w, `{"done":%t}`, finish.Load())
+		id := r.URL.Query().Get("attempt")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method + " " + r.URL.Path {
+		case "POST /start":
+			if n, ok := starts[id]; !ok || n != 0 {
+				t.Errorf("unexpected or repeated execution %q", id)
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			starts[id]++
+			w.WriteHeader(http.StatusNoContent)
+		case "GET /load":
+			if starts[id] != 1 {
+				t.Errorf("poll without start %q", id)
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			fmt.Fprintf(w, `{"done":%t}`, finish.Load())
+		default:
+			http.NotFound(w, r)
+		}
 	}))
-	t.Cleanup(store.Close)
+	t.Cleanup(func() {
+		store.Close()
+		for id, n := range starts {
+			if n != 1 {
+				t.Errorf("expected one execution of %q, got %d", id, n)
+			}
+		}
+	})
 	t.Setenv("STZ_LOAD_URL", strings.Replace(store.URL, "127.0.0.1", "10.0.2.2", 1))
-	return &finish, &attempts
+	return &finish
 }
 
 // One stable URL, one unbroken response during migration, then a new VM.
 // The service speaks HTTP and never sees task descriptors.
 func TestServiceSnapshotMigration(t *testing.T) {
-	finish, attempts := serviceStore(t)
+	finish := serviceStore(t, "template", "snapshot")
 	pair := vmnodes.PairWithInitrd(t, "../../bin/vm/pressure.cpio.gz")
 	a := &vmController{t: t}
 	a.start("/engine", "STZ_LOAD_URL", "--vm-hosts="+pair.RegistryPath, "--adapter=service", "--endpoint=127.0.0.1:0",
@@ -47,7 +78,7 @@ func TestServiceSnapshotMigration(t *testing.T) {
 	}
 	var previous string
 	for _, startup := range []string{"template", "snapshot"} {
-		req, err := http.NewRequestWithContext(a.ctx, http.MethodGet, p.Endpoint+"/query", nil)
+		req, err := http.NewRequestWithContext(a.ctx, http.MethodGet, p.Endpoint+"/query?attempt="+startup, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -58,7 +89,7 @@ func TestServiceSnapshotMigration(t *testing.T) {
 		t.Cleanup(func() { resp.Body.Close() })
 		reader := bufio.NewReader(resp.Body)
 		first, err := reader.ReadString('\n')
-		if err != nil || resp.StatusCode != 200 {
+		if err != nil || resp.StatusCode != 200 || first != startup+"\n" {
 			t.Fatal(resp.Status, first, err)
 		}
 		vm := a.onlyVM()
@@ -80,15 +111,8 @@ func TestServiceSnapshotMigration(t *testing.T) {
 		if err != nil || string(rest) != first {
 			t.Fatal("interrupted stream", first, string(rest), err)
 		}
-		id := strings.TrimSpace(first)
-		if _, ok := attempts.LoadAndDelete(id); !ok {
-			t.Fatal("missing query", id)
-		}
 		previous = vm.UID
-		for len(a.list()) != 0 {
-			time.Sleep(100 * time.Millisecond)
-		}
-		t.Logf("%s query %s completed, worker released", startup, id)
+		a.waitZero()
+		t.Logf("%s query completed once, worker released", startup)
 	}
-	attempts.Range(func(k, v any) bool { t.Error("unexpected replay", k); return true })
 }

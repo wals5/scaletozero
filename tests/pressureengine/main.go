@@ -56,23 +56,47 @@ func newHandler(base string, interval time.Duration) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /work", e.work)
-	mux.HandleFunc("GET /ticks", e.ticks)
-	// A streamed application response must outlive idle timeouts and VM
-	// migration. Its first and final lines identify a single invocation.
-	mux.HandleFunc("GET /query", func(w http.ResponseWriter, r *http.Request) {
-		id := protocol.NewID()
-		io.WriteString(w, id+"\n")
-		if http.NewResponseController(w).Flush() == nil && e.run(r.Context(), id) == nil {
-			io.WriteString(w, id+"\n")
-		}
-	})
+	mux.HandleFunc("GET /ticks", e.stream)
+	mux.HandleFunc("GET /query", e.stream)
 	return mux, nil
+}
+
+// Record one execution before writing any output. The client supplies the
+// identity across snapshot restores. Repeated load polls are not starts.
+func (e *engine) stream(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("attempt")
+	if id == "" {
+		http.Error(w, "missing attempt", http.StatusBadRequest)
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, e.base+"/start?attempt="+url.QueryEscape(id), nil)
+	if err != nil {
+		http.Error(w, "invalid start request", http.StatusBadRequest)
+		return
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		http.Error(w, "start failed", http.StatusBadGateway)
+		return
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		http.Error(w, "start rejected", http.StatusBadGateway)
+		return
+	}
+	if r.URL.Path == "/ticks" {
+		e.ticks(w, r, id)
+		return
+	}
+	io.WriteString(w, id+"\n")
+	if http.NewResponseController(w).Flush() == nil && e.run(r.Context(), id) == nil {
+		io.WriteString(w, id+"\n")
+	}
 }
 
 // Flush numbered application messages independently of the load control
 // loop. The final count also catches a lost tail or an early EOF.
-func (e *engine) ticks(w http.ResponseWriter, r *http.Request) {
-	id := protocol.NewID()
+func (e *engine) ticks(w http.ResponseWriter, r *http.Request, id string) {
 	w.Header().Set("X-Stream-ID", id)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
