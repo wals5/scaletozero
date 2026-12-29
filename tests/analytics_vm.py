@@ -34,8 +34,10 @@ def guest_image(engine, image_dir, *, migration=False):
         yield image
 
 
-def test_migration(engine, image):
-    env = dict(os.environ, STZ_SQL_ENGINE=engine, STZ_SQL_INITRD=str(image.resolve(strict=True)),
+def test_migration(engine, *, image=None, hosts=None):
+    env = dict(os.environ, STZ_SQL_ENGINE=engine,
+               STZ_SQL_HOSTS=str(hosts.resolve(strict=True)) if hosts else "",
+               STZ_SQL_INITRD=str(image.resolve(strict=True)) if image else "",
                STZ_SQL_MEMORY_MIB="4096" if engine == "spark" else "1024")
     subprocess.run([env.get("GO", "go"), "test", "-race", "-count=1", "-timeout=30m", "-v",
                     "-tags=vmtest,sqltest", "-run", "^TestSQLLiveMigration$", "./cmd/scaletozero"],
@@ -151,14 +153,21 @@ if __name__ == "__main__":
     parser.add_argument("--migration", action="store_true", help="run live SQL migration tests")
     parser.add_argument("--trials", type=int, help="first-result samples per mode (default 2)")
     parser.add_argument("--mode", choices=("cold", "snapshot"))
-    parser.add_argument("--image-dir", type=Path, help="reuse prebuilt ENGINE.cpio.gz files")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--hosts", type=Path, help="migration registry for nodes with the selected guest")
+    source.add_argument("--image-dir", type=Path, help="reuse prebuilt ENGINE.cpio.gz files")
     args = parser.parse_args()
+    if args.hosts and not (args.migration and args.engine):
+        parser.error("--hosts requires --migration and a single --engine")
     if args.migration:
         if args.mode or args.trials is not None:
             parser.error("--mode and --trials apply only to first-result timings")
+        if args.hosts:
+            test_migration(args.engine, hosts=args.hosts)
+            raise SystemExit(0)
         for engine in ([args.engine] if args.engine else ENGINES):
             with guest_image(engine, args.image_dir, migration=True) as image:
-                test_migration(engine, image)
+                test_migration(engine, image=image)
         raise SystemExit(0)
     if args.engine == "sqlite":
         parser.error("sqlite requires --migration")

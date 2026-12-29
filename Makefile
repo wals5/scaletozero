@@ -89,6 +89,7 @@ analytics-test: build
 analytics-vm-test: build vm-kernel
 	python3 -B tests/analytics_vm.py
 
-sql-migration-test: build vm-kernel
+sql-migration-test: build $(if $(SQL_HOSTS),,vm-kernel)
 	GO="$(GO)" python3 -B tests/analytics_vm.py --migration \
-		$(if $(SQL_ENGINE),--engine "$(SQL_ENGINE)") $(if $(SQL_IMAGE_DIR),--image-dir "$(SQL_IMAGE_DIR)")
+		$(if $(SQL_ENGINE),--engine "$(SQL_ENGINE)") \
+		$(if $(SQL_HOSTS),--hosts "$(SQL_HOSTS)") $(if $(SQL_IMAGE_DIR),--image-dir "$(SQL_IMAGE_DIR)")

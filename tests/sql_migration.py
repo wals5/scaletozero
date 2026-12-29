@@ -61,7 +61,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         query = self.rfile.read(int(self.headers["Content-Length"])).decode()
-        if query not in ("SELECT sleep(12), 6*7", "SELECT 40+3"):
+        if query == "SELECT ? + 3":
+            conn = http.client.HTTPConnection(gate, timeout=15)
+            try:
+                conn.request("GET", "/inputs/units")
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise RuntimeError("input unavailable")
+                query = f"SELECT {int(response.read())} + 3"
+            finally:
+                conn.close()
+        elif query not in ("SELECT sleep(12), 6*7", "SELECT 40+3"):
             return self.send_error(400)
         self.server.queries += 1
         row = execute(query)
@@ -75,6 +85,9 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     version, execute = connect(sys.argv[1])
+    # Readiness means a query has run, including Spark's lazy initialization.
+    if list(execute("SELECT 1")) != [1]:
+        raise RuntimeError("engine initialization failed")
     address, port = os.environ["STZ_ENGINE_ADDR"].split(":")
     with HTTPServer((address, int(port)), Handler) as server:
         server.queries = 0
