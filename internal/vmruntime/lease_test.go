@@ -20,7 +20,7 @@ import (
 // Drop a single launch connection while both VMs and their independent
 // gateways are serving. The daemon itself must stay available.
 func TestVMLeaseIsolation(t *testing.T) {
-	qemu := recordQEMUPIDs(t)
+	qemu := vmnodes.RecordQEMUPIDs(t)
 	pair := vmnodes.Pair(t)
 	a := pair.Nodes["a"]
 	endpoint, disconnect := leaseRelay(t, a.Endpoint)

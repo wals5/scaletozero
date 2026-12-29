@@ -110,7 +110,7 @@ func (m *interruptedSource) Dial(ctx context.Context, channel string) (net.Conn,
 }
 
 func TestVMNodeFailures(t *testing.T) {
-	qemu := recordQEMUPIDs(t)
+	qemu := vmnodes.RecordQEMUPIDs(t)
 	pair := vmnodes.Pair(t)
 	a, b := pair.Nodes["a"], pair.Nodes["b"]
 	target := &stagedHost{Host: pair.Hosts["b"], waiting: make(chan *stagedMachine)}
@@ -268,43 +268,8 @@ func TestVMNodeFailures(t *testing.T) {
 	if _, err := r.Create(ctx, w.ID); !errors.Is(err, syscall.ECONNREFUSED) || len(r.Inventory()) != 0 {
 		t.Fatal("offline source launch:", err)
 	}
-	checkReleased(t, gatewayDir, qemuProcess{pid: readPID(t, gatewayDir)})
+	checkReleased(t, gatewayDir, qemuProcess{pid: vmnodes.ReadPID(t, gatewayDir)})
 	t.Log("source loss retired UID, QEMU processes, forwarded ports and private sockets")
-}
-
-// Record only QEMUs launched by this test. exec preserves the PID, and
-// each node (and the gateway) has its own private temporary directory.
-func recordQEMUPIDs(t *testing.T) string {
-	t.Helper()
-	qemu := os.Getenv("STZ_TEST_QEMU")
-	if qemu == "" {
-		qemu = "qemu-system-x86_64"
-	}
-	path := filepath.Join(t.TempDir(), "qemu")
-	script := `#!/bin/sh
-set -eu
-echo $$ > "$TMPDIR/test.pid"
-exec "$STZ_REAL_QEMU" "$@"
-`
-	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("STZ_REAL_QEMU", qemu)
-	t.Setenv("STZ_TEST_QEMU", path)
-	return path
-}
-
-func readPID(t *testing.T, dir string) string {
-	t.Helper()
-	path := filepath.Join(dir, "test.pid")
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	return strings.TrimSpace(string(b))
 }
 
 func deleteAfterDisconnect(t *testing.T, ctx context.Context, r *Runtime, w runtime.Instance) {
@@ -337,7 +302,7 @@ func (p qemuProcess) gone() bool {
 
 func checkProcess(t *testing.T, parent int, dir string, sockets ...string) qemuProcess {
 	t.Helper()
-	pid := readPID(t, dir)
+	pid := vmnodes.ReadPID(t, dir)
 	status, err := os.ReadFile("/proc/" + pid + "/status")
 	if err != nil || !bytes.Contains(status, []byte(fmt.Sprintf("PPid:\t%d\n", parent))) {
 		t.Fatalf("expected process %s to be a child of %d: %v", pid, parent, err)

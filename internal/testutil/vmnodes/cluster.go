@@ -72,16 +72,17 @@ func Pair(t *testing.T) *Cluster {
 // PairWithInitrd supplies both private daemons with the same test guest.
 func PairWithInitrd(t *testing.T, initrd string) *Cluster {
 	t.Helper()
-	return pair(t, initrd, 0, 0)
+	return PairWithInitrdAndCapacity(t, initrd, 0, 0)
 }
 
 // PairWithCapacity starts two real daemons with identical admission budgets.
 func PairWithCapacity(t *testing.T, cpus, memoryMiB int) *Cluster {
 	t.Helper()
-	return pair(t, "../../bin/vm/initramfs.cpio.gz", cpus, memoryMiB)
+	return PairWithInitrdAndCapacity(t, "../../bin/vm/initramfs.cpio.gz", cpus, memoryMiB)
 }
 
-func pair(t *testing.T, initrd string, cpus, memoryMiB int) *Cluster {
+// PairWithInitrdAndCapacity runs a custom guest under a per-daemon budget.
+func PairWithInitrdAndCapacity(t *testing.T, initrd string, cpus, memoryMiB int) *Cluster {
 	t.Helper()
 	// Keep QEMU's private Unix socket names short even in nested tests.
 	tmp, err := os.MkdirTemp("", "stz-nodes-")
@@ -267,4 +268,40 @@ func nodeCertificates(t *testing.T, dir string) (caFile, server, client string) 
 		write(path+".key", "PRIVATE KEY", der, err)
 	}
 	return caFile, server, client
+}
+
+// RecordQEMUPIDs records only QEMUs launched by this test. exec preserves the PID, and
+// each node (and the gateway) has its own private temporary directory.
+func RecordQEMUPIDs(t *testing.T) string {
+	t.Helper()
+	qemu := os.Getenv("STZ_TEST_QEMU")
+	if qemu == "" {
+		qemu = "qemu-system-x86_64"
+	}
+	path := filepath.Join(t.TempDir(), "qemu")
+	script := `#!/bin/sh
+set -eu
+echo $$ > "$TMPDIR/test.pid"
+exec "$STZ_REAL_QEMU" "$@"
+`
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STZ_REAL_QEMU", qemu)
+	t.Setenv("STZ_TEST_QEMU", path)
+	return path
+}
+
+// ReadPID consumes the last recorded QEMU PID in a daemon or gateway directory.
+func ReadPID(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "test.pid")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(b))
 }

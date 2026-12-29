@@ -38,6 +38,15 @@ type loadService struct {
 	uploads  map[string]string
 }
 
+func newLoadService(t *testing.T) *loadService {
+	t.Helper()
+	s := &loadService{t: t, target: loadTarget{MemoryMiB: 244}, finished: map[string]bool{}, uploads: map[string]string{}}
+	service := httptest.NewServer(s)
+	t.Cleanup(service.Close)
+	t.Setenv("STZ_LOAD_URL", strings.Replace(service.URL, "127.0.0.1", "10.0.2.2", 1))
+	return s
+}
+
 func (s *loadService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -140,10 +149,7 @@ func (a *vmController) pressure(vm vmruntime.Info, ready func(vmruntime.Pressure
 }
 
 func TestActivePressure(t *testing.T) {
-	s := &loadService{t: t, target: loadTarget{MemoryMiB: 244}, finished: map[string]bool{}, uploads: map[string]string{}}
-	service := httptest.NewServer(s)
-	t.Cleanup(service.Close)
-	t.Setenv("STZ_LOAD_URL", strings.Replace(service.URL, "127.0.0.1", "10.0.2.2", 1))
+	s := newLoadService(t)
 	pair := vmnodes.PairWithInitrd(t, "../../bin/vm/pressure.cpio.gz")
 	api := &vmController{t: t}
 	api.start("/engine", "STZ_LOAD_URL", "--vm-hosts="+pair.RegistryPath, "--max-workers=1", "--max-attempts=1",
