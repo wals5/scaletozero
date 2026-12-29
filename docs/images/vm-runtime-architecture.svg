@@ -1,0 +1,201 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1480" height="1072" viewBox="0 0 1480 1072" role="img" aria-labelledby="title desc">
+  <title id="title">ScaleToZero · VM runtime architecture</title>
+  <desc id="desc">A remote service worker uses two separate QEMU processes. On the controller host, the HTTP proxy sends requests through a loopback forward on a gateway QEMU with no guest OS. A Go Ethernet switch links the gateway to the active virtio NIC on the compute host. Only compute QEMU runs Linux, vm-init, compute_ctl and the engine. The engine accesses object storage through the same NIC, switch and gateway NAT. The controller can move the guest while keeping the gateway in place.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Segoe UI", Arial, "Liberation Sans", sans-serif; font-size: 22px; fill: #edf5ff }
+      .title { font-size: 33px; font-weight: 700 }
+      .section { font-size: 18px; font-weight: 700; letter-spacing: 1.8px }
+      .name { font-size: 25px; font-weight: 700 }
+      .note { font-size: 21px; fill: #ccdaeb }
+      .link { font-size: 21px; font-weight: 600 }
+      .code { font: 600 21px "SFMono-Regular", Consolas, "Liberation Mono", monospace }
+      .num { font-size: 20px; font-weight: 700; fill: #0b1523; text-anchor: middle }
+      .blue { fill: #a7d3ff }
+      .green { fill: #6ce9c3 }
+      .gold { fill: #ffca88 }
+      .purple { fill: #d3bbff }
+      rect { stroke-width: 1.8 }
+      .base { fill: #122236; stroke: #46627d }
+      .control { fill: #1e334a; stroke: #5481a8 }
+      .runtime { fill: #10292f; stroke: #318f7c }
+      .supervisor { fill: #113a37; stroke: #43a58d }
+      .data { fill: #32281f; stroke: #a87d4f }
+      .meta { fill: #2a2345; stroke: #a88ad7 }
+      .icon,.wire { fill: none; stroke-linecap: round; stroke-linejoin: round }
+      .icon { stroke: currentColor; stroke-width: 2.6 }
+      .wire { stroke-width: 3 }
+      .request { stroke: #91bde8; marker-end: url(#blue-arrow) }
+      .task { stroke: #62dfbe; marker-end: url(#green-arrow) }
+      .object { stroke: #f4b86c; marker-end: url(#gold-arrow) }
+      .signal { stroke: #c9a8ff; marker-end: url(#purple-arrow) }
+    </style>
+    <marker id="blue-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#91bde8"/>
+    </marker>
+    <marker id="green-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#62dfbe"/>
+    </marker>
+    <marker id="gold-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#f4b86c"/>
+    </marker>
+    <marker id="purple-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#c9a8ff"/>
+    </marker>
+    <g id="worker" class="icon">
+      <rect x="6" y="6" width="30" height="30" rx="4"/>
+      <rect x="14" y="14" width="14" height="14" rx="2"/>
+      <path d="M13 1v5M21 1v5M29 1v5M13 36v5M21 36v5M29 36v5M1 13h5M1 21h5M1 29h5M36 13h5M36 21h5M36 29h5"/>
+    </g>
+    <g id="bucket" class="icon">
+      <ellipse cx="22" cy="8" rx="20" ry="7"/>
+      <path d="M2 8l5 29q15 10 30 0l5-29M5 24q17 10 34 0"/>
+    </g>
+    <g id="gateway" class="icon">
+      <rect x="1" y="10" width="40" height="22" rx="5"/>
+      <path d="M9 18h23l-4-4m5 10H10l4 4M21 10V2M21 32v8"/>
+    </g>
+  </defs>
+
+  <rect width="1480" height="1072" rx="20" fill="#0b1523"/>
+  <text x="26" y="46" class="title">ScaleToZero <tspan class="green">· VM runtime architecture</tspan></text>
+  <text x="1454" y="44" text-anchor="end" class="code blue">01 / 02  ·  One remote worker</text>
+
+  <!-- The proxy belongs to the pool. The gateway and switch belong to the worker. -->
+  <g id="controller-host">
+    <rect x="340" y="70" width="484" height="790" rx="16" class="base"/>
+    <text x="362" y="110" class="section blue">CONTROLLER HOST</text>
+    <text x="802" y="110" class="note" text-anchor="end">Fixed</text>
+    <g text-anchor="middle">
+      <rect x="362" y="134" width="440" height="140" rx="12" class="control"/>
+      <path d="M582 152V256" stroke="#5481a8" stroke-width="1.8"/>
+      <text x="472" y="174" class="name green">HTTP proxy</text>
+      <text x="472" y="213" class="note">Lease a slot</text>
+      <text x="472" y="245" class="note">Stream the reply</text>
+      <text x="692" y="174" class="name blue">VM runtime</text>
+      <text x="692" y="213" class="note">Start and resize</text>
+      <text x="692" y="245" class="note">Move and retire</text>
+
+      <path d="M472 275V355" class="wire task"/>
+      <text x="486" y="322" text-anchor="start" class="link green">HTTP</text>
+      <path d="M692 275V355" class="wire request"/>
+      <text x="678" y="322" text-anchor="end" class="link blue">Control</text>
+    </g>
+    <g id="network-virtualization">
+      <rect x="362" y="360" width="440" height="238" rx="12" class="control"/>
+      <use xlink:href="#gateway" transform="translate(382 378) scale(.88)" color="#a7d3ff"/>
+      <text x="432" y="405" class="name blue">Gateway QEMU</text>
+      <text x="782" y="404" class="note" text-anchor="end">Per worker</text>
+      <g text-anchor="middle">
+        <text x="582" y="446" class="code">-machine none</text>
+        <text x="582" y="480" class="note">libslirp networking · no guest OS</text>
+        <path d="M384 503H780" stroke="#5481a8" stroke-width="1.8"/>
+        <text x="582" y="540" class="link green">TCP forwarding · outbound NAT</text>
+        <text x="582" y="575" class="note">Gateway 10.0.2.2 · DNS 10.0.2.3</text>
+      </g>
+    </g>
+    <path d="M452 599V685" class="wire task"/>
+    <path d="M482 689V603" class="wire task"/>
+    <text x="510" y="653" class="link green">Unix socket · frames</text>
+    <g text-anchor="middle">
+      <rect x="362" y="690" width="440" height="148" rx="12" class="control"/>
+      <text x="582" y="732" class="name blue">Ethernet switch</text>
+      <text x="582" y="772" class="note">Runs in the Go controller</text>
+      <text x="582" y="808" class="note">One active NIC per worker</text>
+    </g>
+  </g>
+
+  <!-- External clients and the object store use different connections. -->
+  <g id="external" text-anchor="middle">
+    <rect x="24" y="134" width="240" height="140" rx="12" class="runtime"/>
+    <text x="144" y="174" class="name">HTTP client</text>
+    <text x="144" y="213" class="code green">GET /query</text>
+    <text x="144" y="245" class="note">Stable service URL</text>
+    <path d="M265 188H357" class="wire task"/>
+    <path d="M361 220H269" class="wire task"/>
+    <rect x="24" y="382" width="240" height="194" rx="12" class="data"/>
+    <use xlink:href="#bucket" transform="translate(122 404)" color="#ffca88"/>
+    <text x="144" y="488" class="name gold">Object storage</text>
+    <text x="144" y="525" class="note">Durable inputs</text>
+    <text x="144" y="555" class="note">and results</text>
+    <path d="M361 462H269" class="wire object"/>
+    <path d="M265 494H357" class="wire object"/>
+  </g>
+
+  <g id="legend">
+    <rect x="24" y="690" width="240" height="148" rx="12" class="base"/>
+    <path d="M44 726H90" class="wire task"/>
+    <text x="106" y="733" class="note">Traffic</text>
+    <path d="M44 764H90" class="wire request"/>
+    <text x="106" y="771" class="note">Control</text>
+    <path d="M44 802H90" class="wire object"/>
+    <text x="106" y="809" class="note">Object I/O</text>
+  </g>
+
+  <!-- Only the compute process has vCPUs and a Linux guest. -->
+  <g id="compute-host">
+    <rect x="960" y="70" width="496" height="790" rx="16" class="base"/>
+    <text x="982" y="110" class="section green">COMPUTE HOST</text>
+    <text x="1434" y="110" class="note" text-anchor="end">A or B</text>
+    <g text-anchor="middle">
+      <rect x="982" y="134" width="452" height="140" rx="12" class="control"/>
+      <text x="1208" y="174" class="name blue">vm-node</text>
+      <text x="1208" y="213" class="note">Launch and reap compute QEMU</text>
+      <text x="1208" y="245" class="note">Relay QMP commands and VM state</text>
+      <path d="M803 204H977" class="wire request"/>
+      <text x="892" y="187" class="link blue">Node API</text>
+      <text x="892" y="237" class="note">mTLS</text>
+    </g>
+    <path d="M1208 275V330" class="wire request"/>
+    <text x="1228" y="311" class="link blue">Launch</text>
+    <g id="compute-virtualization">
+      <rect x="982" y="335" width="452" height="503" rx="12" class="runtime"/>
+      <use xlink:href="#worker" transform="translate(1004 354) scale(.85)" color="#6ce9c3"/>
+      <text x="1054" y="380" class="name green">Compute QEMU</text>
+      <text x="1412" y="379" class="note" text-anchor="end">KVM or TCG</text>
+      <text x="1208" y="416" class="note" text-anchor="middle">q35 · vCPUs · RAM · virtio balloon</text>
+      <rect x="1002" y="440" width="412" height="378" rx="12" class="supervisor"/>
+      <text x="1020" y="475" class="section green">LINUX GUEST</text>
+      <text x="1396" y="475" class="code" text-anchor="end">10.0.2.15</text>
+      <text x="1208" y="510" class="note" text-anchor="middle">vm-init · PID 1 · resource agent :9091</text>
+      <g text-anchor="middle">
+        <rect x="1020" y="536" width="170" height="109" rx="10" class="runtime"/>
+        <text x="1105" y="570" class="code green">compute_ctl</text>
+        <text x="1105" y="599" class="note">HTTP :9090</text>
+        <text x="1105" y="628" class="note">Track activity</text>
+        <rect x="1250" y="536" width="146" height="109" rx="10" class="runtime"/>
+        <text x="1323" y="570" class="name green">Engine</text>
+        <text x="1323" y="599" class="note">Child</text>
+        <text x="1323" y="628" class="note">process</text>
+        <path d="M1191 578H1245" class="wire task"/>
+        <path d="M1249 605H1195" class="wire task"/>
+        <path d="M1105 718V650" class="wire task"/>
+        <path d="M1323 646V714" class="wire object"/>
+        <text x="1122" y="690" text-anchor="start" class="link green">HTTP</text>
+        <text x="1306" y="690" text-anchor="end" class="link gold">I/O</text>
+        <rect x="1020" y="719" width="376" height="81" rx="10" class="runtime"/>
+        <text x="1208" y="752" class="link green">virtio NIC · Linux TCP/IP</text>
+        <text x="1208" y="783" class="note">Guest sockets move with RAM</text>
+      </g>
+    </g>
+  </g>
+  <g id="worker-link" text-anchor="middle">
+    <text x="892" y="728" class="link green">Ethernet</text>
+    <path d="M803 747H1015" class="wire task"/>
+    <path d="M1019 773H807" class="wire task"/>
+    <text x="892" y="805" class="note">mTLS via</text>
+    <text x="892" y="831" class="note">vm-node</text>
+  </g>
+
+  <g id="paths">
+    <rect x="24" y="886" width="1432" height="162" rx="16" class="base"/>
+    <text x="48" y="925" class="section blue">REQUEST PATHS</text>
+    <text x="1432" y="925" text-anchor="end" class="note">Each worker has its own private network and loopback ports</text>
+    <path d="M48 946H1432" stroke="#46627d" stroke-width="1.8"/>
+    <text x="48" y="982" class="link green">Inbound HTTP</text>
+    <text x="273" y="982" class="note">Client → proxy → gateway TCP forward → switch → virtio NIC → compute_ctl → engine</text>
+    <text x="48" y="1022" class="link gold">Object I/O</text>
+    <text x="273" y="1022" class="note">Engine → virtio NIC → switch → gateway NAT → object storage</text>
+  </g>
+</svg>

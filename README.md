@@ -8,16 +8,18 @@
 | --- | --- | --- |
 | 1. [Scale to zero and wake](#quick-start) | Wake on HTTP demand or a committed job, add workers as demand grows and release the last idle worker. | [1,000 local SQLite cycles](docs/testing.md#repeated-wake-and-release) reused one URL and released both worker processes each time. Zero requires no warm reserve. |
 | 2. [Engine control](#engine-contract) | Start a foreground engine with `compute_ctl`, verify readiness, track active work and drain it before exit. | [Spark and DuckDB](docs/engines/analytics.md) use the same service contract. Work must stay observable until it finishes. |
-| 3. [VM execution](#virtual-machines) | Boot a dedicated Linux guest for each worker and route traffic through its gateway. | [QEMU](docs/vm.md) supports KVM and TCG. Kubernetes Pods are a separate runtime. Running a VM inside a Pod is unsupported. |
+| 3. [VM execution](#vm-runtime-architecture) | Boot a dedicated Linux guest for each worker and route traffic through its gateway. | [QEMU](docs/vm.md) supports KVM and TCG. Kubernetes Pods are a separate runtime. Running a VM inside a Pod is unsupported. |
 | 4. [Fast wake](docs/vm.md#snapshot-restore) | Capture an initialized guest before its first request. Restore it under a fresh worker identity on the next wake. | [Snapshot tests](docs/testing.md#wake-latency) reuse initialization. Previous sessions end at shutdown. Controller restart discards the template. |
 | 5. [Live resizing](docs/vm.md#active-vm-resizing) | Adjust online CPUs and effective memory while work continues, using guest pressure and resource floors. | [Resource tests](docs/testing.md#guest-memory-and-node-capacity) check resizing and reuse. Node admission reserves the VM ceiling until exit. |
-| 6. [Live migration](docs/vm.md#how-forwarding-survives-a-move) | Move a running guest between nodes while the gateway preserves the network path. | [Six planned moves](docs/testing.md#observed-sql-moves) on one TCG host kept SQL queries connected. Brief pauses are possible. Cross-machine KVM remains unmeasured. |
+| 6. [Live migration](#network-forwarding-and-live-migration) | Move a running guest between nodes while the gateway preserves the network path. | [Six planned moves](docs/testing.md#observed-sql-moves) on one TCG host kept SQL queries connected. Brief pauses are possible. Cross-machine KVM remains unmeasured. |
 
 [Try it with curl](#quick-start) · [Query S3 with DuckDB or Spark](docs/engines/analytics.md) · [Run batch jobs](#run-a-python-command) · [Deploy on Kubernetes](internal/kuberuntime/README.md#run-an-http-service) · [Use a VM snapshot](docs/oci.md#serve-http-from-a-local-image)
 
 [![The built-in proxy leases a live HTTP slot. The job API queues durable attempts. Both wake the same kind of worker pool. The supervisor launches the engine and tracks activity. Workers access storage directly. A fresh VM can restore an unassigned template. Guest pressure guides live sizing. The dispatcher commits at most one result pointer per job. The controller drains idle workers.](docs/images/scaletozero-architecture.svg)](docs/images/scaletozero-architecture.svg)
 
-[Full-size diagram](docs/images/scaletozero-architecture.svg) · [Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [Migration pause](docs/testing.md#live-migration-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md) · [Design review](docs/architecture-review.md)
+**Diagrams** · [Full-size overview](docs/images/scaletozero-architecture.svg) · [VM runtime architecture](#vm-runtime-architecture) · [Network forwarding and live migration](#network-forwarding-and-live-migration)
+
+[Quick start](#quick-start) · [Wake latency](docs/testing.md#wake-latency) · [Migration pause](docs/testing.md#live-migration-latency) · [VM guide](docs/vm.md) · [Engine contract](#engine-contract) · [Design](#design) · [Tests](docs/testing.md) · [Design review](docs/architecture-review.md)
 
 Each controller owns **one pool of interchangeable workers**. Choose a service or a job queue. A worker must be able to restart from empty local state. The [Spark example](docs/engines/analytics.md) runs a local driver. [Distributed Spark scheduling](docs/engines/spark.md), background jobs that return before finishing and controller high availability are outside this contract.
 
@@ -124,6 +126,16 @@ Use `make vm` to build the controller, node daemon, minimal x86-64 Linux kernel 
 | `--runtime=kubernetes` | One standalone Pod per worker | Automatic worker count, fixed Pod limits and UID-checked removal |
 | `--runtime=vm` | One QEMU guest per worker, locally or through mTLS node agents | Snapshots, a warm reserve, active resizing, standby and live migration |
 
+#### VM runtime architecture
+
+A remote worker uses **one Linux guest and two QEMU processes**. On the compute host, `vm-node` launches the guest with KVM or TCG. Inside Linux, `vm-init` starts `compute_ctl`, which launches the engine. On the controller host, a separate [gateway QEMU](internal/vm/network) runs with `-machine none` and has no guest CPU or kernel. The controller's Ethernet switch links the gateway to the guest's virtio NIC.
+
+[![The controller connects a per-worker gateway to a remote Linux VM through vm-node. HTTP reaches compute_ctl through a TCP forward. The engine reaches object storage through the same NIC and gateway NAT.](docs/images/vm-runtime-architecture.svg)](docs/images/vm-runtime-architecture.svg)
+
+The proxy sends requests to a loopback port that the gateway forwards to `10.0.2.15:9090` in the guest. A separate forward reaches the resource agent on port `9091`. Object reads and writes bypass the HTTP proxy and use the gateway's outbound NAT. Each worker has a private network, so guests can reuse the same IP address.
+
+#### Idle shutdown and wake
+
 **What counts as idle?** The proxy holds a slot until the HTTP exchange ends. A sleeping SQL query keeps its worker busy even at zero CPU usage. An idle keep-alive socket holds no slot. The idle timer runs while the queue is empty and the worker has no active work. After `scaling.idleTimeout` (default `1m`), the controller drains workers above the warm reserve, requests termination and verifies removal.
 
 **Choose how to wake from zero.** The proxy accepts a request or the job queue signals a committed submission. The scheduler handles these events and also checks demand periodically. The next worker can start in two ways.
@@ -146,6 +158,8 @@ VM state restore runs from enabling incoming migration through QEMU reporting `r
 
 These historical timings predate parallel TCG on incoming guests. The [phase breakdown and first capture cost](docs/engines/analytics.md#vm-time-to-first-result) come from QEMU TCG software emulation on a shared host with a three-row CSV in a local S3 fixture. Values are medians of three runs except for one cold Spark run. Use `make analytics-vm-test` to measure your host. [VM timing fields](docs/vm.md#startup-timing) work with any engine.
 
+#### Live resizing and standby
+
 For long-running jobs, add the following flags before the engine command to enable [active VM resizing](docs/vm.md#active-vm-resizing). A worker starts at its ceiling. These settings let it shrink from 4 CPUs and 2 GiB to a floor of 1 CPU and 1 GiB when the workload permits.
 
 ```bash
@@ -157,7 +171,19 @@ Choose the floor for the engine's working set and possible bursts. To adapt CPUs
 
 For a pool with bursts of work, enable [automatic VM standby](docs/vm.md#automatic-standby) with `--vm-standby-after=15s --vm-idle-cpus=1 --vm-idle-memory-mib=384 --idle-timeout=1m`. At the default ceiling the guest goes from **2 CPUs / 512 MiB → 1 CPU / 384 MiB → zero**. A task arriving during standby restores the same VM before dispatch.
 
-With two VM hosts, `POST /v1/vms/{id}/migrate` moves a running guest. `POST /v1/vms/{id}/resize` adjusts online vCPUs and effective memory. Both operations require the worker UID from `GET /v1/vms`. The manual resize API requires an idle guest to reduce memory. Only the active policy can reclaim memory during work, with a fresh reserve check at each step. [Automatic placement and balancing](docs/vm.md#capacity-and-automatic-migration) require host budgets. Automatic moves require full RAM. An explicit move of a pressure-reduced busy VM requires a new reserve check. Direct VM port forwards bypass activity accounting and are incompatible with service pools, snapshots, automatic resizing and standby.
+Use `POST /v1/vms/{id}/resize` with the worker UID from `GET /v1/vms` to adjust online vCPUs and effective memory. The manual resize API requires an idle guest to reduce memory. Only the active policy can reclaim memory during work, with a fresh reserve check at each step.
+
+#### Network forwarding and live migration
+
+**During a planned move**, the client TCP connection stays open at the proxy. The gateway keeps its TCP forwards and outbound NAT mappings. QEMU pre-copies RAM to host B while A serves traffic, then pauses A to transfer the remaining pages, CPU registers and device state. The engine and Linux TCP sockets move with guest memory. The guest keeps its IP and MAC addresses.
+
+[![Before migration the gateway forwards only to A. After the final state copy the controller switches both directions to B and resumes it. Idle shutdown later removes the guest and gateway while keeping the service URL.](docs/images/vm-network-migration.svg)](docs/images/vm-network-migration.svg)
+
+**At cutover**, the [controller](internal/vmruntime/migrate.go) waits for QEMU to report A as `postmigrate` and B as `paused`. The [switch](internal/vm/network/switch.go) changes both directions between complete Ethernet frames and closes A's link. The controller resumes B, verifies it is running and retires A. The request can pause long enough to hit a client timeout. [Connection continuity](docs/vm.md#how-forwarding-survives-a-move) depends on the controller, gateway and active network path staying available.
+
+**At zero**, the last idle worker drains, the engine exits and Linux powers off. The runtime closes the switch and gateway, frees the forwarded ports, drops NAT mappings and releases the node reservation. The service URL and any clean snapshot template remain available. The next request gets a fresh worker UID and gateway. Previous engine sessions end at shutdown.
+
+With two VM hosts, use `POST /v1/vms/{id}/migrate` with the worker UID from `GET /v1/vms`. [Automatic placement and balancing](docs/vm.md#capacity-and-automatic-migration) require host budgets. Automatic moves require full RAM. An explicit move of a pressure-reduced busy VM requires a new reserve check. Direct VM port forwards bypass activity accounting and are incompatible with service pools, snapshots, automatic resizing and standby.
 
 **Exercise all six capabilities together.** [`make sql-migration-test`](docs/testing.md#live-migration-during-sql) runs SQLite, DuckDB and Spark `local[2]` in separate VMs. Each engine initializes, scales to zero and wakes from a snapshot. During `SELECT sleep(12), 6*7`, the pressure policy reclaims memory and can reduce the online CPU count before a planned move. The test moves A → B and then B → A, checking the original TCP connection and a follow-up query each time. After another idle shutdown it restores a fresh worker and reads changed input. [Results and limits](docs/testing.md#observed-sql-moves) cover synchronous HTTP with a reachable gateway. Native database sessions and abrupt host loss need separate tests.
 

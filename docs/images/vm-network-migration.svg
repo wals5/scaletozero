@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1480" height="1420" viewBox="0 0 1480 1420" role="img" aria-labelledby="title desc">
+  <title id="title">ScaleToZero · Network forwarding and live migration</title>
+  <desc id="desc">During a planned move, the client socket stays on the HTTP proxy. The per-worker gateway retains the TCP forwards and outbound NAT mappings. Initially a single Ethernet switch connects the gateway to A. B is attached but cannot forward. A separate relay copies guest state, including the Linux TCP sockets. After both QEMU states are verified, the switch commits B between complete frames, fences A and the controller resumes B. The same query can continue after a pause. Scaling to zero drains and removes the worker and its gateway. A later request uses a new worker at the original HTTP endpoint.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Segoe UI", Arial, "Liberation Sans", sans-serif; font-size: 22px; fill: #edf5ff }
+      .title { font-size: 33px; font-weight: 700 }
+      .section { font-size: 18px; font-weight: 700; letter-spacing: 1.8px }
+      .name { font-size: 25px; font-weight: 700 }
+      .note { font-size: 21px; fill: #ccdaeb }
+      .link { font-size: 21px; font-weight: 600 }
+      .code { font: 600 21px "SFMono-Regular", Consolas, "Liberation Mono", monospace }
+      .num { font-size: 20px; font-weight: 700; fill: #0b1523; text-anchor: middle }
+      .blue { fill: #a7d3ff }
+      .green { fill: #6ce9c3 }
+      .gold { fill: #ffca88 }
+      .purple { fill: #d3bbff }
+      rect { stroke-width: 1.8 }
+      .base { fill: #122236; stroke: #46627d }
+      .control { fill: #1e334a; stroke: #5481a8 }
+      .runtime { fill: #10292f; stroke: #318f7c }
+      .supervisor { fill: #113a37; stroke: #43a58d }
+      .data { fill: #32281f; stroke: #a87d4f }
+      .meta { fill: #2a2345; stroke: #a88ad7 }
+      .icon,.wire { fill: none; stroke-linecap: round; stroke-linejoin: round }
+      .icon { stroke: currentColor; stroke-width: 2.6 }
+      .wire { stroke-width: 3 }
+      .request { stroke: #91bde8; marker-end: url(#blue-arrow) }
+      .task { stroke: #62dfbe; marker-end: url(#green-arrow) }
+      .object { stroke: #f4b86c; marker-end: url(#gold-arrow) }
+      .signal { stroke: #c9a8ff; marker-end: url(#purple-arrow) }
+    </style>
+    <marker id="blue-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#91bde8"/>
+    </marker>
+    <marker id="green-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#62dfbe"/>
+    </marker>
+    <marker id="gold-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#f4b86c"/>
+    </marker>
+    <marker id="purple-arrow" markerWidth="16" markerHeight="18" refX="13" refY="9" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M3 2L12 9 3 16" class="wire" stroke="#c9a8ff"/>
+    </marker>
+  </defs>
+
+  <rect width="1480" height="1420" rx="20" fill="#0b1523"/>
+  <text x="26" y="46" class="title">ScaleToZero <tspan class="green">· Network forwarding and live migration</tspan></text>
+  <text x="1454" y="44" text-anchor="end" class="code blue">02 / 02  ·  Host A → Host B</text>
+
+  <!-- These endpoints do not migrate. The two traffic paths share one gateway. -->
+  <g id="fixed-path">
+    <rect x="24" y="70" width="1432" height="190" rx="16" class="base"/>
+    <text x="48" y="108" class="section blue">WHAT STAYS IN PLACE</text>
+    <text x="1432" y="108" text-anchor="end" class="note">The controller and per-worker gateway must remain reachable</text>
+    <g text-anchor="middle">
+      <rect x="46" y="132" width="378" height="106" rx="12" class="runtime"/>
+      <text x="235" y="175" class="name green">Client ↔ HTTP proxy</text>
+      <text x="235" y="212" class="note">Same client TCP connection</text>
+      <text x="487" y="166" class="link green">HTTP</text>
+      <path d="M425 184H546" class="wire task"/>
+      <path d="M550 211H429" class="wire task"/>
+      <rect x="551" y="132" width="378" height="106" rx="12" class="control"/>
+      <text x="740" y="175" class="name blue">Gateway QEMU</text>
+      <text x="740" y="212" class="note">TCP forwards · NAT mappings</text>
+      <text x="992" y="166" class="link gold">Data</text>
+      <path d="M930 184H1051" class="wire object"/>
+      <path d="M1055 211H934" class="wire object"/>
+      <rect x="1056" y="132" width="378" height="106" rx="12" class="data"/>
+      <text x="1245" y="175" class="name gold">Object storage</text>
+      <text x="1245" y="212" class="note">Same outbound TCP connection</text>
+    </g>
+  </g>
+
+  <!-- Green frames follow the active NIC. Purple arrows carry the separate state stream. -->
+  <g id="before">
+    <rect x="24" y="282" width="1432" height="328" rx="16" class="base"/>
+    <path d="M726 239V347" class="wire task"/>
+    <path d="M754 351V243" class="wire task"/>
+    <circle cx="62" cy="321" r="16" class="green"/><text x="62" y="328" class="num">1</text>
+    <text x="94" y="328" class="section green">BEFORE · HOST A SERVES THE REQUEST</text>
+    <text x="1432" y="328" text-anchor="end" class="note">Host B attaches a standby NIC while A keeps running</text>
+    <g text-anchor="middle">
+      <rect x="46" y="352" width="378" height="120" rx="12" class="supervisor"/>
+      <text x="235" y="389" class="name green">Host A · running</text>
+      <text x="235" y="422" class="note">virtio A · 10.0.2.15</text>
+      <text x="235" y="452" class="note">Engine and open TCP sockets</text>
+      <rect x="551" y="352" width="378" height="120" rx="12" class="control"/>
+      <text x="740" y="389" class="name blue">Ethernet switch</text>
+      <text x="740" y="422" class="note">Gateway ↔ NIC A</text>
+      <text x="740" y="452" class="note">Only A can send or receive</text>
+      <rect x="1056" y="352" width="378" height="120" rx="12" class="base" stroke-dasharray="8 6"/>
+      <text x="1245" y="389" class="name">Host B · incoming</text>
+      <text x="1245" y="422" class="note">virtio B · pending</text>
+      <text x="1245" y="452" class="note">No application traffic</text>
+      <text x="487" y="394" class="link green">Frames</text>
+      <path d="M425 411H546" class="wire task"/>
+      <path d="M550 438H429" class="wire task"/>
+      <text x="992" y="394" class="note">Standby</text>
+      <path d="M930 425H1040" class="wire" stroke="#7892ad" stroke-dasharray="6 7"/>
+      <path d="M1042 413V437" class="wire" stroke="#7892ad"/>
+
+      <rect x="46" y="494" width="378" height="94" rx="12" class="meta"/>
+      <text x="235" y="532" class="link purple">QEMU pre-copy</text>
+      <text x="235" y="565" class="note">RAM, then CPU and device state</text>
+      <path d="M425 541H546" class="wire signal"/>
+      <rect x="551" y="494" width="378" height="94" rx="12" class="meta"/>
+      <text x="740" y="532" class="link purple">Controller relay</text>
+      <text x="740" y="565" class="note">Separate migration stream</text>
+      <path d="M930 541H1051" class="wire signal"/>
+      <rect x="1056" y="494" width="378" height="94" rx="12" class="meta"/>
+      <text x="1245" y="532" class="link purple">QEMU on B loads the guest</text>
+      <text x="1245" y="565" class="note">Linux TCP state moves in RAM</text>
+    </g>
+  </g>
+
+  <g id="cutover">
+    <rect x="24" y="632" width="1432" height="270" rx="16" class="base"/>
+    <circle cx="62" cy="671" r="16" class="blue"/><text x="62" y="678" class="num">2</text>
+    <text x="94" y="678" class="section blue">CUTOVER · ONE ACTIVE NIC</text>
+    <text x="1432" y="678" text-anchor="end" class="note">Execution pauses for the final copy and NIC switch</text>
+    <g text-anchor="middle">
+      <rect x="46" y="702" width="378" height="120" rx="12" class="control"/>
+      <text x="235" y="739" class="name blue">Verify with QMP</text>
+      <text x="235" y="772" class="note">Migration completed</text>
+      <text x="235" y="802" class="code">A postmigrate · B paused</text>
+      <path d="M425 762H546" class="wire request"/>
+      <rect x="551" y="702" width="378" height="120" rx="12" class="control"/>
+      <text x="740" y="739" class="name blue">Commit the switch</text>
+      <text x="740" y="772" class="note">Between complete frames</text>
+      <text x="740" y="802" class="note">Select B and close the link to A</text>
+      <path d="M930 762H1051" class="wire request"/>
+      <rect x="1056" y="702" width="378" height="120" rx="12" class="control"/>
+      <text x="1245" y="739" class="name blue">Resume B</text>
+      <text x="1245" y="772" class="note">Confirm B is running</text>
+      <text x="1245" y="802" class="note">Then retire the source VM</text>
+    </g>
+    <text x="48" y="870" class="note"><tspan class="link gold">Failure before commit</tspan>  ·  Discard B and try to resume A</text>
+    <path d="M740 843V884" stroke="#46627d" stroke-width="1.8"/>
+    <text x="774" y="870" class="note"><tspan class="link gold">After commit</tspan>  ·  Never restart A for this move</text>
+  </g>
+
+  <g id="after">
+    <rect x="24" y="924" width="1432" height="212" rx="16" class="base"/>
+    <circle cx="62" cy="963" r="16" class="green"/><text x="62" y="970" class="num">3</text>
+    <text x="94" y="970" class="section green">AFTER · HOST B CONTINUES THE REQUEST</text>
+    <text x="1432" y="970" text-anchor="end" class="note">The client may see a pause while the TCP connections stay open</text>
+    <g text-anchor="middle">
+      <rect x="46" y="994" width="378" height="120" rx="12" class="base" stroke-dasharray="8 6"/>
+      <text x="235" y="1031" class="name">Host A · VM removed</text>
+      <text x="235" y="1064" class="note">Source QEMU exits</text>
+      <text x="235" y="1094" class="note">Source reservation released</text>
+      <text x="487" y="1036" class="note">Closed</text>
+      <path d="M440 1067H550" class="wire" stroke="#7892ad" stroke-dasharray="6 7"/>
+      <path d="M438 1055V1079" class="wire" stroke="#7892ad"/>
+      <rect x="551" y="994" width="378" height="120" rx="12" class="control"/>
+      <text x="740" y="1031" class="name blue">Same Ethernet switch</text>
+      <text x="740" y="1064" class="note">Gateway ↔ NIC B</text>
+      <text x="740" y="1094" class="note">Only B can send or receive</text>
+      <text x="992" y="1036" class="link green">Frames</text>
+      <path d="M930 1053H1051" class="wire task"/>
+      <path d="M1055 1080H934" class="wire task"/>
+      <rect x="1056" y="994" width="378" height="120" rx="12" class="supervisor"/>
+      <text x="1245" y="1031" class="name green">Host B · running</text>
+      <text x="1245" y="1064" class="note">virtio B · same IP and MAC</text>
+      <text x="1245" y="1094" class="note">Same engine and TCP sockets</text>
+    </g>
+  </g>
+
+  <!-- Scale to zero ends the worker lifetime. A later wake creates a new gateway. -->
+  <g id="zero">
+    <rect x="24" y="1158" width="1432" height="238" rx="16" class="base"/>
+    <circle cx="62" cy="1197" r="16" class="blue"/><text x="62" y="1204" class="num">4</text>
+    <text x="94" y="1204" class="section blue">SCALE TO ZERO · END THE WORKER SESSION</text>
+    <text x="1432" y="1204" text-anchor="end" class="note">No queued or active work · idle timeout elapsed · no warm reserve</text>
+    <g text-anchor="middle">
+      <rect x="46" y="1228" width="378" height="144" rx="12" class="runtime"/>
+      <text x="235" y="1262" class="name green">Drain and stop</text>
+      <text x="235" y="1295" class="note">Stop assigning requests</text>
+      <text x="235" y="1324" class="note">Stop the engine and supervisor</text>
+      <text x="235" y="1353" class="note">PID 1 powers off the guest</text>
+      <path d="M425 1300H546" class="wire request"/>
+      <rect x="551" y="1228" width="378" height="144" rx="12" class="control"/>
+      <text x="740" y="1262" class="name blue">Release the worker</text>
+      <text x="740" y="1295" class="note">Close switch and gateway QEMU</text>
+      <text x="740" y="1324" class="note">Drop forwards, NAT and sockets</text>
+      <text x="740" y="1353" class="note">Release node lease and capacity</text>
+      <path d="M930 1300H1051" class="wire request"/>
+      <rect x="1056" y="1228" width="378" height="144" rx="12" class="control"/>
+      <text x="1245" y="1262" class="name blue">Zero workers</text>
+      <text x="1245" y="1295" class="note">Controller and service URL stay</text>
+      <text x="1245" y="1324" class="note">Optional clean template stays</text>
+      <text x="1245" y="1353" class="note">Next wake · new UID and gateway</text>
+    </g>
+  </g>
+</svg>

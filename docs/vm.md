@@ -1,6 +1,6 @@
 # VM workers and live migration
 
-[Architecture](../README.md#design) · [Tests](testing.md) · [VM runtime](../internal/vmruntime)
+[Architecture](../README.md#design) · [VM runtime diagram](images/vm-runtime-architecture.svg) · [Network and migration diagram](images/vm-network-migration.svg) · [Tests](testing.md) · [VM runtime](../internal/vmruntime)
 
 The controller keeps one logical worker ID, UID, gateway and guest MAC for each worker lifetime. During migration the guest's TCP state moves with Linux memory. The gateway stays on the controller host and keeps both inbound TCP forwards and outbound NAT sessions open. Applications can observe a pause while the destination takes over.
 
