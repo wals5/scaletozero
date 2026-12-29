@@ -1,6 +1,7 @@
 """Exercise real clients, the fixed listener and process lifecycle with stz."""
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import errno
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -118,13 +119,13 @@ def example():
         assert not any(worker_processes(session, "python3"))
 
 
-def config(probe, workers=1):
+def config(probe, workers=1, *, wait_timeout="2s"):
     return f"""listen: 127.0.0.1:0
 engine:
   adapter: service
   command: [python3, "{Path(__file__).resolve()}", serve, "{{port}}"]
   readiness: {probe}
-endpoint: {{listen: "127.0.0.1:0", maxPending: 2, waitTimeout: 2s}}
+endpoint: {{listen: "127.0.0.1:0", maxPending: 2, waitTimeout: {wait_timeout}}}
 scaling: {{maxWorkers: {workers}, idleTimeout: 350ms, interval: 50ms}}
 startup: {{timeout: 1s}}
 """
@@ -200,6 +201,17 @@ def probe_cleanup():
         cli("wait", "--zero", "--timeout", "5s")
 
 
+def port_collision():
+    Path("collide").touch()
+    # Allow two process starts plus the controller's backoff within one request.
+    with run(config("{http: {path: /health}}", wait_timeout="6s")) as (url, session):
+        serving = request(url).decode()
+        assert Path("failed_pid").read_text() != serving
+        cli("wait", "--zero", "--timeout", "5s")
+        assert Path("arrivals").read_text().splitlines() == [f"{serving} /query"]
+        assert not any(worker_processes(session, "python3"))
+
+
 def no_replay():
     with run(config("{exec: [/bin/true]}")) as (url, _):
         for path in ("/lost", "/accepted"):
@@ -210,10 +222,24 @@ def no_replay():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["serve"]:
-        ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), Fixture).serve_forever()
+        address = ("127.0.0.1", int(sys.argv[2]))
+        if Path("collide").exists():
+            # Reserve the address without listening so no probe can succeed.
+            with socket.socket() as occupied:
+                occupied.bind(address)
+                try:
+                    ThreadingHTTPServer(address, Fixture)
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                    Path("failed_pid").write_text(str(os.getpid()))
+                    Path("collide").unlink()
+                    sys.exit(1)
+                raise AssertionError("unexpected bind success")
+        ThreadingHTTPServer(address, Fixture).serve_forever()
     else:
         home = Path.cwd()
-        for scenario in (example, burst, disconnected, aborted, timed_out, probe_cleanup, no_replay):
+        for scenario in (example, burst, disconnected, aborted, timed_out, probe_cleanup, port_collision, no_replay):
             with tempfile.TemporaryDirectory() as directory:
                 os.chdir(directory)
                 try:

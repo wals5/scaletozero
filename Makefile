@@ -25,7 +25,7 @@ integration:
 	@test -x "$(KUBEBUILDER_ASSETS)/kube-apiserver" && test -x "$(KUBEBUILDER_ASSETS)/etcd" || (echo 'Set KUBEBUILDER_ASSETS to the envtest bin directory'; exit 1)
 	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" $(GO) test -count=1 -tags=integration ./internal/kuberuntime
 
-e2e: build
+e2e: build zero-cycle-test
 	python3 tests/local_e2e.py
 	python3 tests/recovery_e2e.py
 	python3 tests/engine_e2e.py
@@ -78,7 +78,11 @@ oci-test: image vm-kernel
 	IMAGE="$(IMAGE)" python3 -B tests/oci_container.py
 	python3 -B tests/oci_vm.py
 
-.PHONY: analytics-test analytics-vm-test sql-migration-test
+.PHONY: zero-cycle-test analytics-test analytics-vm-test sql-migration-test
+ZERO_CYCLES ?= 10
+zero-cycle-test: build
+	python3 -B tests/zero_cycles.py --cycles "$(ZERO_CYCLES)"
+
 analytics-test: build
 	python3 -B tests/analytics_e2e.py
 
