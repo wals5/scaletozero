@@ -2,7 +2,7 @@
 
 [Architecture](../README.md#design) · [VM migration](vm.md) · [Kubernetes deployment](../internal/kuberuntime/README.md) · [DuckDB and Spark examples](engines/analytics.md)
 
-**Start with `make check` on Linux.** It runs vet, Go tests with the race detector and six real-process suites, plus offline image packaging tests. The SQLite example needs the Python standard library with sqlite3 support. The Kubernetes API, Docker and kind targets are independent so a missing cluster cannot silently turn a cluster check into a pass.
+**Start with `make check` on Linux.** It runs vet, Go tests with the race detector and seven real-process suites, plus offline image packaging tests. The SQLite example needs the Python standard library with sqlite3 support. The Kubernetes API, Docker and kind targets are independent so a missing cluster cannot silently turn a cluster check into a pass.
 
 ## Test commands
 
@@ -12,9 +12,10 @@
 | `make race` | Go, cgo and a C compiler | Shared-state safety for concurrent submissions, admissions, completions, drain and teardown |
 | `make coverage` | Go | Cross-package statement coverage in `coverage.out`, including packages exercised by command tests |
 | `make e2e` | Go, Python 3.9+, Linux procfs and file leases in the temporary directory or `/dev/shm` | Process cleanup, controller crashes, storage faults, multi-slot dispatch, custom engines, drain and scale-to-zero |
+| [`make zero-cycle-test`](#repeated-wake-and-release) | Linux procfs, Go and Python with SQLite | Repeatedly wake a local service, check the SQL result and verify worker, listener and file descriptor cleanup. |
 | `make analytics-test` | [Python dependencies and Java 17 or 21](engines/analytics.md) | Real DuckDB and local Spark queries over a loopback S3 fixture, changed objects across wakes, error recovery and process cleanup |
 | `make analytics-vm-test` | [Analytics environment](engines/analytics.md#run-in-a-vm), Docker, ldd and the VM tools below | Compare cold boot, template creation and repeated restores through the complete first SQL result. Reject cold fallback, stale data and engine restarts. |
-| [`make sql-migration-test`](#live-migration-during-sql) | Analytics VM tools, Python with SQLite and NumPy for the DuckDB UDF | Execute long SQL on SQLite, DuckDB and Spark across two live moves. Check one client socket, one execution per query, follow-up results and idle shutdown. |
+| [`make sql-migration-test`](#live-migration-during-sql) | Analytics VM tools, Python with SQLite and NumPy for the DuckDB UDF | Capture and restore initialized SQLite, DuckDB and Spark. Resize and move each guest twice during SQL on one client socket, then wake again with changed input. |
 | `make integration` | Kubernetes 1.31 [envtest](https://book.kubebuilder.io/reference/envtest) binaries in `KUBEBUILDER_ASSETS` | Actual API server validation, conflicting resource versions, stable worker identity, unschedulable Pods, replacement after failure, eviction and UID-fenced deletion |
 | `make smoke` | Docker, curl, GNU timeout and a CA bundle | A read-only, non-root container with the supervisor as PID 1 exits through both API drain and SIGTERM |
 | `make vm-test` | x86-64 Linux, kernel build tools, QEMU 9+ with libslirp for TCG and a C compiler | Two mTLS daemons, active resizing, monitor loss, automatic standby, scale-to-zero, template capture and restore, warm capacity, host loss, migration rollback, TCP continuity, object integrity, lease isolation and network cleanup |
@@ -46,6 +47,35 @@ go tool cover -func=coverage.out | tail -1
 - [Database regression tests](../internal/jobs/management_test.go) race cancellation with claim, exercise holes in the FIFO and validate revision adoption with old queue files. [Pool diagnostics](../internal/pool/diagnostics_test.go) cover launch retry deadlines, stale observations and unavailable workers.
 - [Image packing](../tests/oci_pack.py) checks guest files and unsupported layouts. [OCI and VM](../tests/oci_vm.py) uses `stz doctor`, `up` and `submit` with a copy of the [VM example](../examples/vm.yaml). It checks Python output against the S3 fixture, verifies that `stz status` reports a ready snapshot at zero workers and confirms that a new VM restores the snapshot. Run `make oci-test` separately from CPU-sensitive benchmarks.
 - [Kubernetes wrapper tests](../internal/kuberuntime/wrapper_test.go) inspect application and init containers. Envtest also checks that the real API server accepts the spec. [The Docker test](../tests/oci_container.py) installs the wrapper on a shared volume and executes an unmodified Python image with that mount. Pod execution still requires a cluster.
+
+## Repeated wake and release
+
+```bash
+make zero-cycle-test
+make zero-cycle-test ZERO_CYCLES=1000
+```
+
+The [local SQLite test](../tests/zero_cycles.py) runs ten cycles by default. Each cycle sends HTTP headers and holds the body until the supervisor and the engine are both listening. It checks a different sum on each request, waits for `stz wait --zero` and inspects Linux procfs. Both worker processes and their listening socket inodes must disappear. The original management and application listeners must survive every cycle and disappear after `stz down`.
+
+One Linux run completed 1,000 cycles in 580.16 s, with no additional descriptors left at zero. The run used a 50 ms idle timeout. The duration includes process inspection, CLI calls and concurrent VM tests, so it does not measure wake latency.
+
+The test checks descriptor targets and their counts against the initial controller state. A CLI connection can expire, so an unchanged descriptor count alone could hide a leak. The test allows ordinary asynchronous closes to finish. Its scope is the local controller and its workers on Linux.
+
+The [service suite](../tests/service_e2e.py) also occupies the first allocated port before the engine binds it. The controller must replace the failed worker before the pending request expires. Only the replacement may record the request. Separate checks cover the opposite case, where a request has reached the engine and a lost response must never trigger a replay.
+
+## Guest memory and node capacity
+
+[`TestVMReclaimAndReservation`](../cmd/scaletozero/reservation_live_test.go) runs under `make vm-test`. The node has room for one worker at 2 vCPUs and 512 MiB. The test checks the live guest size, the QEMU process and the node budget independently. One run with QEMU 10.0.13 TCG and the Go race detector produced these observations.
+
+| Phase | Guest memory | QEMU RSS | Reserved memory | Available worker slots |
+| --- | ---: | ---: | ---: | ---: |
+| Touch 244 MiB | 512 MiB | 464,752 KiB | 512 MiB | 0 |
+| Unmap the working set | 512 MiB | 464,772 KiB | 512 MiB | 0 |
+| Automatic balloon adjustment during the same job | 480 MiB | 305,572 KiB | 512 MiB | 0 |
+| Idle shutdown | No VM | Process gone | 0 MiB | 1 |
+| Next job on the same node, new UID | 512 MiB | Unmeasured | 512 MiB | 0 |
+
+QEMU RSS includes emulator overhead. Guest free-page reporting and asynchronous host reclamation also affect it. The observed drop cannot be attributed solely to the 32 MiB balloon change. The test asserts the effective size and [admission budget](vm.md#capacity-and-automatic-migration), records RSS and verifies a second complete shutdown. The [active pressure suite](../cmd/scaletozero/pressure_test.go) separately drives load back up.
 
 ## The local lifecycle
 
@@ -157,29 +187,58 @@ make sql-migration-test
 
 For a single engine use `make sql-migration-test SQL_ENGINE=sqlite`, `SQL_ENGINE=duckdb` or `SQL_ENGINE=spark`. SQLite needs only the Python standard library in the guest. The runner builds and removes an image per engine. To reuse packed test guests, set `SQL_IMAGE_DIR` to a directory containing `<engine>.cpio.gz` built with [`analytics_image.py --migration`](../tests/analytics_image.py) and `stz image build`. The ordinary DuckDB example image lacks NumPy. Each Go test runs with the race detector and a 30-minute timeout. Spark can take several minutes under TCG.
 
-The [test client](../cmd/scaletozero/sql_migration_test.go) opens one TCP socket to the public HTTP endpoint, executes a warm-up query and keeps that socket through both moves. The [guest fixture](../tests/sql_migration.py) registers a scalar function inside each real SQL engine. The runtime, proxy and supervisor have no SQL hooks.
+The [test client](../cmd/scaletozero/sql_migration_test.go) opens one raw TCP socket to the public HTTP endpoint, with no reconnection or HTTP retries. The [guest fixture](../tests/sql_migration.py) registers a scalar function in each real SQL engine. The runtime, proxy and supervisor have no SQL hooks.
 
-1. Execute `SELECT sleep(12), 6*7`. Only the SQL function can signal that execution has started. Its outbound HTTP call stays open until the test releases it.
-2. Wait four seconds, longer than the three-second idle timeout. Verify one active request and no drain. Move A → B and confirm the same VM UID on B before releasing the function.
-3. Require the result `[0, 42]`, then run `SELECT 40+3` on the same socket and require `43`. Check the engine instance marker and consecutive query counts. A duplicate function entry fails the test.
-4. Repeat B → A. Leave the client socket open and wait for the VM inventory to reach zero.
+1. Initialize the engine with `SELECT 1` before opening its HTTP listener. Capture a template before serving the first request. Read the value 10 from a small HTTP fixture, add 3 in SQL and require 13. Wait for zero VMs.
+2. Change the input to 40 and require 43 on restore. Check for one new read, a fresh worker ID and UID, an unchanged initialization marker, a reset query count and `startup=snapshot`. Cold fallback fails the test.
+3. Run `SELECT sleep(12), 6*7`. Only the SQL function can signal entry. Hold its outbound HTTP call open. Wait beyond the three-second idle timeout and check that the request remains active. Require a new verified pressure adjustment during this query and a 64 MiB memory reduction. Record the online CPU count.
+4. Request a move A → B. Verify the same VM UID on B and check both resource measurements against the source before releasing the function. Require `[0, 42]` and then `43` from `SELECT 40+3` on the original socket. A repeated function entry or a gap in the query counter fails the test.
+5. Repeat the long query and move B → A. Wait for zero, change the input to 50, restore the original clean template, require 53 and wait for zero again.
 
-The function waits at least 12 seconds and extends the wait if migration takes longer. Query time includes SQL preparation and that wait. It cannot measure the client-visible pause. Use the [heartbeat benchmark](#live-migration-latency) for that. The test runs two node daemons on one Linux host. Coverage is limited to synchronous HTTP. Spark runs in local mode. Distributed Spark and native database sessions require separate testing.
+A blocked function does not imply low CPU usage across the guest. In one DuckDB trial an assertion demanding one CPU timed out. The last sample showed 57% busy, two online CPUs, 960 MiB of effective memory and no OOM kills. The [policy](../internal/scaling/pressure/policy.go) requires sustained utilization at or below 30% before reducing CPU. The SQL test checks continuity at the measured size. [`TestActivePressure`](../cmd/scaletozero/pressure_test.go) uses a controlled workload to require both CPU reduction and growth.
+
+The function waits at least 12 seconds and extends the wait to cover resizing and migration. The query round trip includes preparation and this wait. Use the [heartbeat benchmark](#live-migration-latency) to measure the client-visible pause. This test uses a mutable HTTP input. The [analytics VM suite](engines/analytics.md#run-in-a-vm) exercises S3 separately. Coverage is limited to synchronous HTTP and local Spark.
+
+By default two node daemons run on one host. For local KVM use `STZ_TEST_ACCEL=kvm make sql-migration-test SQL_ENGINE=sqlite` on a KVM host. For a pair of lab machines, prepare one migration image and install the same kernel and guest on both nodes. For example, after installing the Python dependencies above, run the following on the build host.
+
+```bash
+make build vm-kernel
+python3 -B tests/analytics_image.py --migration duckdb stz-sql:duckdb
+bin/stz image build --image stz-sql:duckdb --output bin/vm/duckdb.cpio.gz
+```
+
+[Register two hosts](vm.md#register-two-migration-hosts) named `a` (initial) and `b`, each with `--initrd=bin/vm/duckdb.cpio.gz`. Use ordered placement. Each daemon chooses its accelerator. The test creates and removes VMs on these nodes. Run the following on the controller host, which also runs the gateway and the HTTP input fixture.
+
+```bash
+make sql-migration-test SQL_ENGINE=duckdb SQL_HOSTS=/path/to/hosts.json
+```
+
+`SQL_HOSTS` requires a single `SQL_ENGINE` and excludes `SQL_IMAGE_DIR`. Both nodes need the guest for that engine. The heartbeat benchmark uses a different guest.
 
 ### Observed SQL moves
 
-All six queries returned `[0, 42]` and all six follow-ups returned `43`. Each engine used a single client connection across both moves. Each long query entered the function once. Each guest was removed after the final idle interval.
+All three engines returned `13`, `43` and `53` at the three wakes, each time with a different VM UID. Each engine kept one client connection through both restores and both moves. Each long query entered the function once and returned `[0, 42]`. All six follow-up queries returned `43`. The final VM inventory was empty in each case.
 
-| Engine | Move | Migration total | QEMU source downtime | Long query round trip |
-| --- | --- | ---: | ---: | ---: |
-| SQLite 3.53.1 | A → B | 3.039 s | 20 ms | 12.266 s |
-| SQLite 3.53.1 | B → A | 3.788 s | 34 ms | 12.427 s |
-| DuckDB 1.4.3 | A → B | 8.133 s | 9 ms | 13.103 s |
-| DuckDB 1.4.3 | B → A | 8.364 s | 38 ms | 13.762 s |
-| Spark 4.0.1 | A → B | 20.678 s | 22 ms | 63.794 s |
-| Spark 4.0.1 | B → A | 23.434 s | 7 ms | 32.334 s |
+| Engine | Move | Online CPUs | Migration total | QEMU source downtime | Long query round trip |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SQLite 3.53.1 | A → B | 1 | 3.522 s | 30 ms | 13.954 s |
+| SQLite 3.53.1 | B → A | 1 | 3.410 s | 9 ms | 15.099 s |
+| DuckDB 1.4.3 | A → B | 2 | 8.029 s | 12 ms | 18.827 s |
+| DuckDB 1.4.3 | B → A | 2 | 7.409 s | 12 ms | 14.728 s |
+| Spark 4.0.1 | A → B | 1 | 36.070 s | 19 ms | 110.522 s |
+| Spark 4.0.1 | B → A | 1 | 37.224 s | 34 ms | 53.180 s |
 
-These are single observations with QEMU 10.0.13 TCG on one shared Linux host, with the Go race detector enabled and other tests running concurrently. Each guest had two vCPUs and 1 GiB of RAM for SQLite or DuckDB, 4 GiB for Spark. The guest used Python 3.12 and Spark ran on OpenJDK 21. The round trip starts after the warm-up query, so the first long query can still include Python worker startup. KVM, separate physical machines and host failure were outside this run.
+These single observations used QEMU 10.0.13 TCG on one shared Linux host with the Go race detector enabled. Other tests ran concurrently. DuckDB used the explicit `SQL_HOSTS` path with two daemons on that same host. The guests used Python 3.12 and Spark ran on OpenJDK 21. The initial size was 2 vCPUs and 1,024 MiB for SQLite and DuckDB, or 4,096 MiB for Spark. Every move preserved the observed CPU count and the reduced memory size of 960 MiB or 4,032 MiB respectively.
+
+The round trip includes SQL execution, waiting for the pressure policy and the test gate. The first long Spark query can also include Python worker startup. The downtime column measures QEMU's source pause. For client-side gaps see the [streaming measurements](#live-migration-latency). This run gives no measurements for KVM, separate physical machines or loss of a host.
+
+These same runs measured elapsed time from the client starting the request through the complete SQL response at each wake. The first column of times includes engine startup and template capture. The later columns include restore, activation, a new HTTP input read and query execution. For a cold-start comparison using S3 data see the [separate analytics benchmark](engines/analytics.md#vm-time-to-first-result).
+
+| Engine | First request with capture | First restore | Restore after both moves |
+| --- | ---: | ---: | ---: |
+| SQLite | 26.352 s | 3.676 s | 2.826 s |
+| DuckDB | 52.536 s | 5.247 s | 5.574 s |
+| Spark | 563.269 s | 24.771 s | 19.980 s |
 
 Two temporary SQLite controls verified the assertions. Replacing the long expression with `SELECT 0, 6*7` produced the expected row but failed the entry check. Calling the function twice in one statement failed the duplicate check.
 

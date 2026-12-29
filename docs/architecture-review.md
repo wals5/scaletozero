@@ -37,6 +37,20 @@ The original failures below were observed against `1c0f788` using local probes. 
 
 Two changes also failed their first adversarial tests during development. With two slow idle probes, processing a late reply started another wave of probes. In a separate test, continuous demand and an unschedulable Pod caused 11–12 creates in 750 ms with a 60 ms startup timeout. The [regressions](../internal/pool/io_test.go) now check one probe per worker per wave and exponential backoff after a confirmed withdrawal. The same short experiments produced zero further probes during the next 500 ms of idle time and two creates in 750 ms. These are local observations.
 
+## Which state survives each transition?
+
+The [combined SQL test](testing.md#live-migration-during-sql) checks the six [core capabilities](../README.md#six-core-capabilities) through the public endpoint. This distinction matters when interpreting a successful request.
+
+| Transition | State that must survive | What would fail the test |
+| --- | --- | --- |
+| Launch fails before readiness | The pending HTTP request and its deadline | The engine receives zero or multiple requests after a [forced bind collision](../tests/service_e2e.py). |
+| Pressure falls during an open request | Active lease, VM identity and enough headroom to keep the task running | [Resource measurements](testing.md#guest-memory-and-node-capacity) disagree with the guest or show a free node slot while the reduced worker can still grow. |
+| A live VM moves | Guest state, in-flight query, worker UID and both TCP paths through the gateway | [The long SQL test](../cmd/scaletozero/sql_migration_test.go) sees a duplicate function entry, a lost response or a changed UID. |
+| The last VM exits | Controller endpoint and optional clean template | The old guest process, its listener or its node reservation survives shutdown. |
+| A snapshot wakes a new VM | Initialized engine state only, before any client request | A prior query counter survives, a new input is never read or an old worker ID or UID returns. |
+
+A marker generated before capture identifies the initialized image. Clones can share that marker, so it cannot distinguish requests. The [stream fixture](../tests/pressureengine/main.go) accepts a host-assigned request ID and reports each start separately from its progress polls. The [host check](../cmd/scaletozero/service_vm_test.go) rejects a second start for the same ID. This detects replays in the test without requiring applications to implement a new interface. HTTP clients remain responsible for handling an ambiguous result if the connection fails.
+
 ## Reproduce and interpret the evidence
 
 ```bash
@@ -48,6 +62,8 @@ make integration
 make analytics-test
 make oci-test
 make vm-test
+make sql-migration-test
+make zero-cycle-test ZERO_CYCLES=1000
 ```
 
 The dependency listing should exclude `internal/objectworker`. The [test matrix](testing.md) describes prerequisites. Statement coverage omits tests behind build tags unless selected. Even complete policy statement coverage cannot prove correctness for every ordering of samples and failures.
